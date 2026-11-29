@@ -91,6 +91,17 @@ const secureManagerView = (()=>{
     if(value.credit){const c=text('div',value.credit);c.style.cssText='font-size:9px;opacity:.6';td.appendChild(c);}
     return td;
   }
+  // v6.11 (owner bug): «السابق 1–1 من 1 التالي» overlapped on 360-412 px phones (three unstyled items with no gap, mixed
+  // directions, inside the sideways-scrolling table). Now: one row (wraps if needed), real gaps, the count isolated so
+  // its digits never mix with the buttons, placed UNDER the table (not inside the scroll area).
+  function pagerLayout(pager,previous,label,next){
+    pager.className='basma-pager';pager.setAttribute?.('dir','rtl');
+    pager.style.cssText='display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:10px;margin:10px 0 4px;width:100%;box-sizing:border-box';
+    for(const b of [previous,next]){b.type='button';b.style.cssText='flex:0 0 auto;min-width:72px;min-height:36px;padding:6px 14px;border-radius:10px;border:1px solid var(--border,#2a3050);background:var(--surface,#1e2438);color:var(--text,#e8eaf0);font:inherit;font-size:13px;line-height:1.2;white-space:nowrap;cursor:pointer';}
+    label.setAttribute?.('dir','auto');label.style.cssText='flex:0 0 auto;white-space:nowrap;unicode-bidi:isolate;font-size:13px;color:var(--text2,#9aa3b8);padding:0 4px';
+    pager.append(previous,label,next);return pager;
+  }
+  function placeAfter(anchor,node){if(!anchor)return;if(typeof anchor.after==='function'&&anchor.parentElement)anchor.after(node);else anchor.appendChild(node);}
   function table(id,rows,cells,click) {
     const body=el(id);let page=0;const size=200;
     el(`${id}-pager`)?.remove();
@@ -101,7 +112,7 @@ const secureManagerView = (()=>{
       if(!rows.length){const td=text('td','لا توجد بيانات مطابقة');td.colSpan=12;const tr=document.createElement('tr');tr.appendChild(td);body.appendChild(tr);}
       label.textContent=rows.length?`${page*size+1}–${Math.min((page+1)*size,rows.length)} من ${rows.length}`:'0';previous.disabled=page===0;next.disabled=(page+1)*size>=rows.length;
     };
-    previous.addEventListener('click',()=>{page--;draw();});next.addEventListener('click',()=>{page++;draw();});pager.append(previous,label,next);body.parentElement?.parentElement?.appendChild(pager);draw();
+    previous.addEventListener('click',()=>{page--;draw();});next.addEventListener('click',()=>{page++;draw();});pagerLayout(pager,previous,label,next);placeAfter(body.parentElement?.parentElement,pager);draw();
   }
   // v6.8: each day row keeps its check-in and check-out records (address + exact point) for the place shown next to the time.
   function withPlaces(rows,records){
@@ -139,7 +150,7 @@ const secureManagerView = (()=>{
     table('daily-details-body',rows,r=>[r.date,r.name,r.warehouseName,r.statusLabel,checkCell(r,'in'),checkCell(r,'out'),r.actualWorkMinutes==null?'—':(r.actualWorkMinutes/60).toFixed(2),r.delayMins]);
     el('daily-details-modal').style.display='flex';
   }
-  return {today,el,text,time,table,dataset,filters,financial,details,checkCell};
+  return {today,el,text,time,table,dataset,filters,financial,details,checkCell,pagerLayout};
 })();
 
 let dashboardTicket=0,attendanceTicket=0,reportTicket=0,payrollTicket=0;
@@ -149,7 +160,10 @@ let dashboardTicket=0,attendanceTicket=0,reportTicket=0,payrollTicket=0;
 const managerHomeTimeoutMs=()=>Number(window.BASMA_MANAGER_TIMEOUT_MS)||25000;
 function applyManagerHome(home,{offline=false}={}){
   COMPANY_INFO={...(COMPANY_INFO||{}),...(home.info||{})};
-  if(!offline)managerData.prime(home); // v6.6: the instant draw from the phone runs before sign-in (no session to prime)ALL_EMPLOYEES=home.employees||{};ALL_WAREHOUSES=home.warehouses||{};
+  if(!offline)managerData.prime(home); // v6.6: the instant draw from the phone runs before sign-in (no session to prime)
+  // v6.11 (owner bug): this line was INSIDE the comment above since v6.6, so the staff list stayed empty after managerHome
+  // (the "جدول مواعيد خاص بموظف" list showed nobody while the dashboard counted the employee).
+  ALL_EMPLOYEES=home.employees||{};ALL_WAREHOUSES=home.warehouses||{};fillScheduleEmployees();
   // Badges and company status arrive inside managerHome: the badge listeners start from them (no extra call).
   if(!offline&&home.badges&&typeof DB?.prime==='function'){DB.prime('managerList',{kind:'badges'},home.badges);DB.poll?.();} // badge listeners update from this answer (no extra call)
   const name=document.getElementById('sb-company'),logo=document.getElementById('sb-logo');
@@ -353,6 +367,20 @@ if(typeof pageLoaders!=='undefined'){
 let managerSubscriptions=[],managerStatusSubscription=null;
 function stopManagerSubscriptions(){for(const [query,handler]of managerSubscriptions)query.off('value',handler);managerSubscriptions=[];if(managerStatusSubscription){managerStatusSubscription[0].off('value',managerStatusSubscription[1]);managerStatusSubscription=null;}}
 function clearManagerData(){if(adminNotifPageListener&&DB){DB.ref(`companies/${COMPANY_ID}/notifications/admin`).off('value',adminNotifPageListener);adminNotifPageListener=null;}if(adminNotifBadgeListener?.query){adminNotifBadgeListener.query.off('value',adminNotifBadgeListener.handler);adminNotifBadgeListener=null;}stopManagerSubscriptions();managerData.clear();dashboardTicket++;attendanceTicket++;reportTicket++;payrollTicket++;requestTickets.leaves++;requestTickets.excuses++;ALL_EMPLOYEES={};ALL_WAREHOUSES={};reportData=[];payrollData={};}
+// v6.11 (owner): «جدول مواعيد خاص بموظف» lists EVERY active employee (also one not activated yet, marked), sorted by
+// name, with the employee number (two people can share a name). Disabled employees are not listed. Keeps the choice.
+function fillScheduleEmployees(){
+  const sel=document.getElementById('sched-emp-sel');if(!sel)return 0;
+  const keep=sel.value,staff=ALL_EMPLOYEES&&typeof ALL_EMPLOYEES==='object'?ALL_EMPLOYEES:{};
+  const rows=Object.entries(staff).filter(([,e])=>e&&(e.status==='approved'||e.status==='pending_activation'))
+    .sort(([ia,a],[ib,b])=>String(a.name||'').localeCompare(String(b.name||''),'ar')||String(a.empId||'').localeCompare(String(b.empId||''))||ia.localeCompare(ib));
+  const first=document.createElement('option');first.value='';first.textContent=rows.length?'اختر...':'لا يوجد موظفون بعد';
+  const options=rows.map(([id,e])=>{const o=document.createElement('option');o.value=id;o.textContent=`${e.name||'بدون اسم'}${e.empId?` (${e.empId})`:''}${e.status==='pending_activation'?' — لم يفعّل بعد':''}`;return o;});
+  sel.replaceChildren(first,...options);
+  if(keep&&rows.some(([id])=>id===keep))sel.value=keep;
+  return rows.length;
+}
+if(typeof populateWHSelects==='function'){const originalPopulate=populateWHSelects;populateWHSelects=function(...args){const result=originalPopulate.apply(this,args);fillScheduleEmployees();return result;};}
 loadAllData=async function(){
   showLoading('جاري تحميل البيانات...');
   try{managerData.invalidate();await loadDashboard();populateWHSelects();loadBadges();loadAdminNotifBadge();}
@@ -382,7 +410,7 @@ async function loadManagerRequests(collection){
       if(!items.length)list.appendChild(secureManagerView.text('p','لا توجد طلبات مطابقة'));
       const pager=document.createElement('div'),back=secureManagerView.text('button','السابق'),next=secureManagerView.text('button','التالي');
       back.disabled=page===0;next.disabled=(page+1)*size>=items.length;back.addEventListener('click',()=>{page--;draw();});next.addEventListener('click',()=>{page++;draw();});
-      pager.append(back,secureManagerView.text('span',`${items.length?page*size+1:0}–${Math.min((page+1)*size,items.length)} من ${items.length}`),next);list.appendChild(pager);
+      secureManagerView.pagerLayout(pager,back,secureManagerView.text('span',`${items.length?page*size+1:0}–${Math.min((page+1)*size,items.length)} من ${items.length}`),next);list.appendChild(pager);
     };draw();
   }catch(error){if(ticket!==requestTickets[collection])return;list.replaceChildren(secureManagerView.text('p','تعذر إكمال التحميل؛ لم تُعرض قائمة جزئية. أعد المحاولة.'));showToast(window.BasmaErrors?.message(error)??error.message,'error');}
 }
@@ -535,7 +563,7 @@ async function managerListLoad(name,box,load,{loading='جاري التحميل..
   try{const value=await load();token.check();return ticket===listTickets[name]?value:null;}
   catch(error){if(ticket!==listTickets[name]||error?.code==='stale-manager-scope')return null;managerListState(box,'error',{text:'تعذر تحميل القائمة. '+managerErrorText(error),error,retry:()=>pageLoaders[currentPage]?.()});return null;}
 }
-async function refreshStaff(){const [staff,branches]=await Promise.all([managerListAll('employees'),managerListAll('warehouses')]);ALL_EMPLOYEES=staff.items;ALL_WAREHOUSES=branches.items;return {staff,branches};}
+async function refreshStaff(){const [staff,branches]=await Promise.all([managerListAll('employees'),managerListAll('warehouses')]);ALL_EMPLOYEES=staff.items;ALL_WAREHOUSES=branches.items;fillScheduleEmployees();return {staff,branches};}
 
 loadEmployees=async function(){
   const grid=document.getElementById('emp-grid');
@@ -800,7 +828,7 @@ loadAdminNotifPage=async function(){
   list.replaceChildren();if(!(value.order||[]).length){managerListState(list,'empty',{text:'🔕 لا توجد إشعارات'});return;}draw(value);
 };
 // The inline page map holds the original functions; point it at the server-backed loaders.
-if(typeof pageLoaders!=='undefined'){pageLoaders.emps=()=>loadEmployees();pageLoaders.warehouses=()=>{window.basmaLoadLeaflet().catch(()=>{});return loadWarehouses();};pageLoaders.messages=()=>loadMessages();pageLoaders.settings=async()=>{window.basmaLoadLeaflet().catch(()=>{});refreshOverlapWarnings();renderLocalCard();updateRepDates();await loadSettings();const v=id=>document.getElementById(id)?.value;setNote('tw-overlap-note',overlapsPair({from:v('ci-from'),to:v('ci-to')},{from:v('co-from')})?overlapText({checkIn:{from:v('ci-from'),to:v('ci-to')},checkOut:{from:v('co-from')}}):'');};pageLoaders['admin-notifs']=()=>loadAdminNotifPage();}
+if(typeof pageLoaders!=='undefined'){pageLoaders.emps=()=>loadEmployees();pageLoaders.warehouses=()=>{window.basmaLoadLeaflet().catch(()=>{});return loadWarehouses();};pageLoaders.messages=()=>loadMessages();pageLoaders.settings=async()=>{window.basmaLoadLeaflet().catch(()=>{});fillScheduleEmployees();refreshOverlapWarnings();renderLocalCard();updateRepDates();await loadSettings();const v=id=>document.getElementById(id)?.value;setNote('tw-overlap-note',overlapsPair({from:v('ci-from'),to:v('ci-to')},{from:v('co-from')})?overlapText({checkIn:{from:v('ci-from'),to:v('ci-to')},checkOut:{from:v('co-from')}}):'');};pageLoaders['admin-notifs']=()=>loadAdminNotifPage();}
 // v6.4 (owner, 26 Nov 2026): Leaflet (148 KB) is loaded only when a map is needed, not on every open. Same file on
 // this site (/manager/assets/leaflet/), same CSP; marker images come from the same folder.
 let leafletLoading=null;

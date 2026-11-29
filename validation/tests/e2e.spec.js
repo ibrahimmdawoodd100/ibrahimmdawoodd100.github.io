@@ -653,7 +653,7 @@ test.describe('a phone with the OLD version updates itself; the address box (loc
     expect((await phone.cdp.send('WebAuthn.getCredentials', { authenticatorId: phone.authenticatorId })).credentials.length, 'the fingerprint is on this phone').toBe(1);
     await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker?.controller), { timeout: 20000 }).toBe(true); // the old version is cached and in control
     await page.reload(); await expect(page.locator('#btn-checkin')).toBeVisible({ timeout: 30000 });
-    await expect(page.locator('#app-version')).toContainText('الإصدار 6.10', { timeout: 15000 });
+    await expect(page.locator('#app-version')).toContainText('الإصدار 6.11', { timeout: 15000 });
     const before = await page.locator('#app-version').innerText();
     // A NEW release appears on the server (only the service worker's version code changes, as in a real release).
     // The new release stays on the server until the END of this test (like a real release); it is restored only then.
@@ -740,5 +740,45 @@ test.describe('the address box on a holiday, out of range (local emulators)', ()
       await shot(d, 'diagnostics-last-address');
     }, { timeout: 90000 });
     await g.context.close();
+  });
+});
+
+// ---------------- v6.11 (owner bugs, 29 Nov 2026): schedule list + dashboard pager on a narrow phone ----------------
+test.describe('manager on a phone: schedule list and pager layout (local emulators)', () => {
+  test.skip(MODE !== 'emulator', 'runs against the local emulators');
+  test('«جدول مواعيد خاص بموظف» lists every active employee; the dashboard pager never overlaps at 360, 390 and 412 px', async ({ browser }) => {
+    const m = await managerSession(browser), { page, g } = m;
+    await test.step('schedule list = every active employee from the server, sorted, with the employee number; one with no schedule opens', async () => {
+      await show(page, 'showPage', 'settings');
+      const expected = await page.evaluate(() => Object.values(ALL_EMPLOYEES).filter(e => e.status === 'approved' || e.status === 'pending_activation').length);
+      expect(expected, 'the company has employees').toBeGreaterThan(25);
+      await expect(page.locator('#sched-emp-sel option')).toHaveCount(expected + 1, { timeout: 15000 });
+      await expect(page.locator('#sched-emp-sel')).toContainText('e2e موظف السجلات (E2E-2)');
+      const names = await page.locator('#sched-emp-sel option').evaluateAll(o => o.slice(1).map(x => x.textContent.split(' (')[0]));
+      expect(names).toEqual([...names].sort((a, b) => a.localeCompare(b, 'ar')));
+      expect(await page.evaluate(() => !ALL_EMPLOYEES['e2e-emp2'].schedule), 'E2E-2 has no own schedule yet').toBe(true);
+      await page.selectOption('#sched-emp-sel', 'e2e-emp2'); await expect(page.locator('#sched-form')).toBeVisible();
+      await shot(page, 'schedule-list');
+    }, { timeout: 60000 });
+    await test.step('dashboard pager «السابق 1–N من N التالي» at 360, 390 and 412 px: no overlap, inside the screen, under the table', async () => {
+      await show(page, 'showPage', 'dash'); await expect(page.locator('#dash-tbody-pager')).toBeAttached({ timeout: 15000 });
+      for (const width of [360, 390, 412]) {
+        await page.setViewportSize({ width, height: 800 }); await page.locator('#dash-tbody-pager').scrollIntoViewIfNeeded();
+        const box = await page.evaluate(() => {
+          const p = document.getElementById('dash-tbody-pager'), r = n => n.getBoundingClientRect();
+          return { inScroll: !!p.closest('.table-wrap'), vw: document.documentElement.clientWidth,
+            parts: [...p.children].map(c => ({ t: c.textContent, l: r(c).left, ri: r(c).right, top: r(c).top, b: r(c).bottom, clipped: c.scrollWidth > c.clientWidth + 1 })) };
+        });
+        expect(box.inScroll, `${width}px: pager is not inside the sideways-scrolling table`).toBe(false);
+        expect(box.parts.map(x => x.t)[0]).toBe('السابق'); expect(box.parts[1].t).toMatch(/^\d+–\d+ من \d+$/); expect(box.parts[2].t).toBe('التالي');
+        for (const x of box.parts) { expect(x.l, `${width}px: "${x.t}" starts inside the screen`).toBeGreaterThanOrEqual(0); expect(x.ri, `${width}px: "${x.t}" ends inside the screen`).toBeLessThanOrEqual(box.vw); expect(x.clipped, `${width}px: "${x.t}" text not cut`).toBe(false); }
+        for (let i = 0; i < 3; i++) for (let j = i + 1; j < 3; j++) {
+          const a = box.parts[i], b = box.parts[j], overlapX = Math.min(a.ri, b.ri) - Math.max(a.l, b.l), overlapY = Math.min(a.b, b.b) - Math.max(a.top, b.top);
+          expect(overlapX > -6 && overlapY > 0, `${width}px: "${a.t}" and "${b.t}" do not overlap (at least 6 px apart)`).toBe(false);
+        }
+        await shot(page, `dash-pager-${width}`);
+      }
+    }, { timeout: 60000 });
+    await g.verify(page, 'manager phone layout'); await g.context.close();
   });
 });
