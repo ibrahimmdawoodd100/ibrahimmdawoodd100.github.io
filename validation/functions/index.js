@@ -133,8 +133,21 @@ exports.managerRecords = endpoint(['manager'], async ({ member, data }) => {
   }
   const from = isoDay(data.from), to = isoDay(data.to);
   if (from > to || (Date.parse(to) - Date.parse(from)) / 86400000 > 30) p.fail('اختر فترة لا تتجاوز 31 يومًا', 'invalid-argument');
-  const [records, leaves, excuses] = await Promise.all([query('records', 'dateKey', from, to), query('leaves', 'date', from, to), query('excuses', 'date', from, to)]);
   const pick = value => Object.fromEntries(RECORD_FIELDS.filter(key => value?.[key] !== undefined).map(key => [key, value[key]]));
+  // v6.12 (launch audit): page mode. A month of a company above ~450 employees has more than 20,000 records, so the
+  // whole-range answer was refused (after reading 7.4 MB). With page:true the records come 10,000 at a time, in
+  // date+key order, with a cursor; leaves and excuses come with the first page. Without page:true: unchanged.
+  if (data.page === true) {
+    const PAGE = 10000;
+    let q = db.ref(`companies/${cid}/records`).orderByChild('dateKey');
+    if (data.after != null) { const at = isoDay(data.after?.date); if (at < from || at > to) p.fail('طلب غير صالح', 'invalid-argument'); q = q.startAfter(at, p.key(data.after?.key)); } else q = q.startAt(from);
+    const raw = (await q.endAt(to).limitToFirst(PAGE + 1).get()).val() || {};
+    const entries = Object.entries(raw).sort(([ka, a], [kb, b]) => String(a?.dateKey || '').localeCompare(String(b?.dateKey || '')) || ka.localeCompare(kb));
+    const page = entries.slice(0, PAGE), last = page.at(-1), next = entries.length > PAGE && last ? { date: last[1]?.dateKey || from, key: last[0] } : null;
+    const [leaves, excuses] = data.after != null ? [{}, {}] : await Promise.all([query('leaves', 'date', from, to), query('excuses', 'date', from, to)]);
+    return { from, to, records: Object.fromEntries(page.map(([id, r]) => [id, pick(r)])), leaves: bounded(leaves), excuses: bounded(excuses), next };
+  }
+  const [records, leaves, excuses] = await Promise.all([query('records', 'dateKey', from, to), query('leaves', 'date', from, to), query('excuses', 'date', from, to)]);
   return { from, to, records: Object.fromEntries(Object.entries(bounded(records)).map(([id, r]) => [id, pick(r)])), leaves: bounded(leaves), excuses: bounded(excuses) };
 });
 // Manager list pages (employees, branches, messages, missions, admin notifications, settings) through one small call
@@ -149,18 +162,53 @@ const LIST_PAGES = {
 };
 // Owner decisions 2/4/5 + closed months: payroll for months from rules.RULES_FROM is computed HERE (same rules file as
 // the pages). After the 5-day grace a closed month is saved once (payrollSnapshots) and never recalculated.
-async function computePayrollMonth(cid, zone, month) {
+// v6.12 (launch audit): payroll in PARTS of 500 employees. A month of a company above ~900 employees has more than
+// 40,000 records: the whole-month read was refused (after reading 15-17 MB) and month close never saved. Up to 500
+// employees nothing changes (one month read). Above that, part k = employees k*500 … k*500+499 (sorted ids); each
+// part reads only ITS employees' records through the existing records index on empId, filtered to the month.
+const PAYROLL_PART = 500;
+const payrollCompact = r => ({ employeeId: r.employeeId, name: r.name, empId: r.empId, salary: r.salary, due: r.due, deductPct: r.deductPct, absentDays: r.absentDays, workingDays: r.workingDays, employedDays: r.employedDays, deduction: r.deduction, net: r.net,
+    days: r.days.map(d => ({ date: d.date, statusLabel: d.statusLabel, delayMins: d.delayMins || 0 })) });
+async function payrollBase(cid) {
+  const [employees, settings, warehouses, salaries] = await Promise.all([read(`companies/${cid}/employees`), read(`companies/${cid}/settings`), read(`companies/${cid}/warehouses`), read(`privatePayroll/${cid}`)]);
+  const staff = employees || {}, ids = Object.keys(staff).sort();
+  return { staff, settings: settings || {}, warehouses: warehouses || {}, salaries: salaries || {}, ids, parts: ids.length <= PAYROLL_PART ? 1 : Math.ceil(ids.length / PAYROLL_PART) };
+}
+async function computePayrollPart(cid, zone, month, base, part) {
   const today = companyToday(zone), [y, m] = month.split('-').map(Number), last = new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10);
   const from = `${month}-01`, to = last < today ? last : today, range = (c, field) => db.ref(`companies/${cid}/${c}`).orderByChild(field).startAt(from).endAt(to).limitToFirst(40001).get().then(x => x.val() || {});
-  const [employees, settings, warehouses, salaries, records, leaves, excuses] = await Promise.all([read(`companies/${cid}/employees`), read(`companies/${cid}/settings`), read(`companies/${cid}/warehouses`), read(`privatePayroll/${cid}`), range('records', 'dateKey'), range('leaves', 'date'), range('excuses', 'date')]);
-  if (Object.keys(records).length > 40000) p.fail('عدد السجلات كبير جدًا لهذا الشهر', 'resource-exhausted');
-  const staff = employees || {}, rows = rules.build({ records, employees: staff, leaves, excuses, settings: settings || {}, warehouses: warehouses || {}, from, to, timeZone: zone, today });
-  const result = rules.payrollV2(rows, staff, salaries || {}, { month, settings: settings || {}, warehouses: warehouses || {}, timeZone: zone });
-  const compact = r => ({ employeeId: r.employeeId, name: r.name, empId: r.empId, salary: r.salary, due: r.due, deductPct: r.deductPct, absentDays: r.absentDays, workingDays: r.workingDays, employedDays: r.employedDays, deduction: r.deduction, net: r.net,
-    days: r.days.map(d => ({ date: d.date, statusLabel: d.statusLabel, delayMins: d.delayMins || 0 })) });
-  return { month, rows: result.rows.map(compact), missing: result.missing.map(eid => staff[eid]?.name || eid), rules: 'v2', to };
+  let records, staff = base.staff, leaves, excuses;
+  if (base.parts === 1) {
+    [records, leaves, excuses] = await Promise.all([range('records', 'dateKey'), range('leaves', 'date'), range('excuses', 'date')]);
+    if (Object.keys(records).length > 40000) p.fail('عدد السجلات كبير جدًا لهذا الشهر', 'resource-exhausted');
+  } else {
+    const ids = base.ids.slice(part * PAYROLL_PART, (part + 1) * PAYROLL_PART), mine = new Set(ids), inMonth = r => r?.dateKey >= from && r?.dateKey <= to;
+    staff = Object.fromEntries(ids.map(eid => [eid, base.staff[eid]]));
+    records = {};
+    for (let i = 0; i < ids.length; i += 100) { // 100 small indexed reads at a time
+      const lists = await Promise.all(ids.slice(i, i + 100).map(eid => db.ref(`companies/${cid}/records`).orderByChild('empId').equalTo(eid).get().then(x => x.val() || {})));
+      for (const list of lists) for (const [id, r] of Object.entries(list)) if (inMonth(r)) records[id] = r;
+    }
+    const only = value => Object.fromEntries(Object.entries(value).filter(([, v]) => mine.has(v?.empId)));
+    [leaves, excuses] = await Promise.all([range('leaves', 'date'), range('excuses', 'date')]).then(([l, x]) => [only(l), only(x)]);
+  }
+  const rows = rules.build({ records, employees: staff, leaves, excuses, settings: base.settings, warehouses: base.warehouses, from, to, timeZone: zone, today });
+  const result = rules.payrollV2(rows, staff, base.salaries, { month, settings: base.settings, warehouses: base.warehouses, timeZone: zone });
+  return { month, rows: result.rows.map(payrollCompact), missing: result.missing.map(eid => staff[eid]?.name || eid), rules: 'v2', to };
 }
-async function payrollMonth(cid, info, month) {
+// part = a number: that part only ({..., part, parts}). No part: the whole month (all parts, one after another).
+async function computePayrollMonth(cid, zone, month, { part } = {}) {
+  const base = await payrollBase(cid);
+  if (part !== undefined) {
+    if (!Number.isInteger(part) || part < 0 || part >= base.parts) p.fail('طلب غير صالح', 'invalid-argument');
+    return { ...(await computePayrollPart(cid, zone, month, base, part)), part, parts: base.parts };
+  }
+  const value = { month, rows: [], missing: [], rules: 'v2', to: null, parts: base.parts };
+  for (let k = 0; k < base.parts; k++) { const one = await computePayrollPart(cid, zone, month, base, k); value.rows.push(...one.rows); value.missing.push(...one.missing); value.to = one.to; }
+  return value;
+}
+async function payrollMonth(cid, info, month, part) {
+  if (part !== undefined && (!Number.isInteger(part) || part < 0)) p.fail('طلب غير صالح', 'invalid-argument');
   if (typeof month !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) p.fail('اختر الشهر', 'invalid-argument');
   if (`${month}-01` < rules.RULES_FROM) throw new p.PolicyError('failed-precondition', 'رواتب هذا الشهر بالقواعد السابقة', { reason: 'v1-month' });
   const zone = info.timeZone, today = companyToday(zone);
@@ -168,10 +216,24 @@ async function payrollMonth(cid, info, month) {
   const [py, pm] = month.split('-').map(Number);
   if (purgeActive(zone) && new Date(Date.UTC(py, pm, 0)).toISOString().slice(0, 10) < purgeCutoff(zone)) throw new p.PolicyError('failed-precondition', 'رواتب هذا الشهر محفوظة على جهاز المدير فقط', { reason: 'device-only' });
   const frozen = month < today.slice(0, 7) && !inLeaveGrace(`${month}-01`, zone);
-  if (frozen) { const saved = await read(`payrollSnapshots/${cid}/${month}`); if (saved) return { ...saved, frozen: true }; }
-  const value = await computePayrollMonth(cid, zone, month);
-  if (frozen) { const t = await db.ref(`payrollSnapshots/${cid}/${month}`).transaction(old => (old ? undefined : { ...value, savedAt: Date.now() })); if (t.committed) await noteChanges(cid, [['payroll', month]]); return { ...(await read(`payrollSnapshots/${cid}/${month}`)), frozen: true }; }
-  return { ...value, frozen: false, closed: month < today.slice(0, 7), graceUntil: month < today.slice(0, 7) ? `${today.slice(0, 7)}-05` : null };
+  // v6.12: a whole value (saved closed month) is served part by part when the page asks for parts.
+  const slice = (value, extra) => {
+    if (part === undefined) return { ...value, ...extra };
+    const rows = value.rows || [], parts = Math.max(1, Math.ceil(rows.length / PAYROLL_PART));
+    if (part >= parts) p.fail('طلب غير صالح', 'invalid-argument');
+    return { ...value, ...extra, rows: rows.slice(part * PAYROLL_PART, (part + 1) * PAYROLL_PART), missing: part === 0 ? value.missing || [] : [], part, parts };
+  };
+  const closed = month < today.slice(0, 7), graceUntil = closed ? `${today.slice(0, 7)}-05` : null;
+  if (frozen) {
+    const saved = await read(`payrollSnapshots/${cid}/${month}`); if (saved) return slice(saved, { frozen: true });
+    // Saving needs the WHOLE month. One part of a large company is shown now; the daily job saves all parts together.
+    if (part !== undefined && (await payrollBase(cid)).parts > 1) return { ...(await computePayrollMonth(cid, zone, month, { part })), frozen: false, closed: true, graceUntil: null, saving: true };
+    const value = await computePayrollMonth(cid, zone, month);
+    const t = await db.ref(`payrollSnapshots/${cid}/${month}`).transaction(old => (old ? undefined : { ...value, savedAt: Date.now() })); if (t.committed) await noteChanges(cid, [['payroll', month]]);
+    return slice(await read(`payrollSnapshots/${cid}/${month}`), { frozen: true });
+  }
+  const value = await computePayrollMonth(cid, zone, month, part === undefined ? {} : { part });
+  return { ...value, frozen: false, closed, graceUntil };
 }
 // One signed page of a collection, oldest first, from a date (cursor = last date + key). Own company only.
 async function syncPage(cid, data) {
@@ -221,9 +283,14 @@ async function ensureClosedSnapshots(cid, zone) {
   for (const back of [1, 2]) {
     const month = new Date(Date.UTC(y, m - 1 - back, 1)).toISOString().slice(0, 7), last = new Date(Date.UTC(y, m - back, 0)).toISOString().slice(0, 10);
     if (`${month}-01` < rules.RULES_FROM || inLeaveGrace(`${month}-01`, zone) || (purgeActive(zone) && last < purgeCutoff(zone)) || (await read(`payrollSnapshots/${cid}/${month}`))) continue;
-    const value = await computePayrollMonth(cid, zone, month);
-    const t = await db.ref(`payrollSnapshots/${cid}/${month}`).transaction(old => (old ? undefined : { ...value, savedAt: Date.now() }));
-    if (t.committed) await noteChanges(cid, [['payroll', month]]);
+    // v6.12: this runs inside the manager's opening call (30 s). A large company (more than one payroll part) is saved
+    // by the daily job instead, and a payroll problem never breaks the opening call.
+    try {
+      if ((await payrollBase(cid)).parts > 1) continue;
+      const value = await computePayrollMonth(cid, zone, month);
+      const t = await db.ref(`payrollSnapshots/${cid}/${month}`).transaction(old => (old ? undefined : { ...value, savedAt: Date.now() }));
+      if (t.committed) await noteChanges(cid, [['payroll', month]]);
+    } catch (error) { console.error('payroll_snapshot_deferred', { code: error.code || 'internal' }); }
   }
 }
 exports.managerList = endpoint(['manager'], async ({ uid, member, info, data }) => {
@@ -231,7 +298,7 @@ exports.managerList = endpoint(['manager'], async ({ uid, member, info, data }) 
   if (data.kind === 'settings') return { settings: (await read(`companies/${cid}/settings`)) || {} };
   // v5.11: the remaining small manager reads (company status, one employee's payroll, badge counts).
   if (data.kind === 'status') return { value: (await read(`companies/${cid}/info/status`)) ?? null };
-  if (data.kind === 'payrollMonth') return payrollMonth(cid, info, data.month);
+  if (data.kind === 'payrollMonth') return payrollMonth(cid, info, data.month, data.part === undefined ? undefined : data.part);
   if (data.kind === 'syncKeys') {
     const [signing, store] = await Promise.all([signingKey(), storeKey(cid)]);
     return { companyId: cid, publicKey: signing.publicKey, storeKey: store.key, keepDays: KEEP_DAYS, purgeStart: PURGE_START, cutoff: purgeCutoff(info.timeZone), today: companyToday(info.timeZone) };
@@ -1226,28 +1293,52 @@ async function freezeClosedPayrolls() {
     } catch (error) { console.error('payroll_freeze_failed', { code: error.code || 'internal' }); }
   }
 }
-exports.dailyBackup = onSchedule({ schedule: 'every day 02:00', timeZone: 'UTC', region, timeoutSeconds: 540, memory: '1GiB', maxInstances: 1 }, async () => {
+// v6.12: backup helpers. Child keys WITHOUT their data (the REST shallow listing, with the admin credential's own token: it
+// stays in memory and is never logged), then every node in pages of at most `page` children.
+const BACKUP_PAGE = 5000;
+async function shallowKeys(path) {
+  const base = new URL(db.app.options.databaseURL || db.ref().toString()), emulator = process.env.FIREBASE_DATABASE_EMULATOR_HOST;
+  const url = emulator ? `http://${emulator}/${path}.json?ns=${base.hostname.split('.')[0]}&shallow=true` : `${base.origin}/${path}.json?shallow=true`;
+  const headers = emulator ? { Authorization: 'Bearer owner' } : { Authorization: `Bearer ${(await db.app.options.credential.getAccessToken()).access_token}` };
+  const res = await fetch(url, { headers });
+  if (!res.ok) throw new Error(`backup_list_failed ${res.status}`);
+  const value = await res.json();
+  return value && typeof value === 'object' ? Object.keys(value).sort() : [];
+}
+async function backupPaged(bucket, prefix, files, collection, path, page) {
+  let cursor, pageNumber = 0;
+  do {
+    let query = db.ref(path).orderByKey().limitToFirst(page);
+    if (cursor) query = query.startAfter(cursor);
+    const snapshot = await query.get();
+    if (!snapshot.exists()) break;
+    const value = snapshot.val(), leaf = value === null || typeof value !== 'object';
+    const bytes = Buffer.from(JSON.stringify(value)), fileName = `${prefix}/${path.replace(/\//g, '~')}-${pageNumber++}.json`;
+    await bucket.file(fileName).save(bytes, { resumable: false, gzip: true, metadata: { contentType:'application/json', cacheControl:'no-store' } });
+    files.push({ fileName, sha256:createHash('sha256').update(bytes).digest('hex'), collection, path, restore: leaf ? 'set' : 'update' });
+    if (leaf) break;
+    snapshot.forEach(item => { cursor = item.key; });
+    if (snapshot.numChildren() < page) break;
+  } while (cursor);
+}
+// v6.12: up to 30 min (page-by-page reading takes longer than one big read; billed only for the time used).
+exports.dailyBackup = onSchedule({ schedule: 'every day 02:00', timeZone: 'UTC', region, timeoutSeconds: 1800, memory: '1GiB', maxInstances: 1 }, async () => {
   const name = backupBucket.value();
   if (!name) throw new Error('BACKUP_BUCKET must reference a private bucket.');
   const bucket = getStorage().bucket(name), [metadata] = await bucket.getMetadata();
   if (metadata.iamConfiguration?.publicAccessPrevention !== 'enforced' || metadata.iamConfiguration?.uniformBucketLevelAccess?.enabled !== true) throw new Error('Backup bucket must enforce public access prevention and uniform bucket-level IAM.');
   const prefix = `basma/${new Date().toISOString().slice(0,10)}/${randomUUID()}`, files = [];
+  // v6.12 (launch audit): the old loop read 100 COMPANIES per answer = every company in ONE answer (433 MB measured for
+  // 14,422 employees; the database limit is 256 MB per answer and this function has 1 GiB). Now each company and each
+  // of its parts is read separately, at most BACKUP_PAGE children per answer (records: 5,000 = ~2 MB).
   for (const collection of ['companies','privatePayroll','attendanceLedger','fullDayLeaveIndex','access','credentials','employeeIndex','accountLinks','audit']) {
-    let cursor, pageNumber = 0;
-    do {
-      let query = db.ref(collection).orderByKey().limitToFirst(100);
-      if (cursor) query = query.startAfter(cursor);
-      const snapshot = await query.get();
-      if (!snapshot.exists()) break;
-      const bytes = Buffer.from(JSON.stringify(snapshot.val())), fileName = `${prefix}/${collection}-${pageNumber++}.json`;
-      await bucket.file(fileName).save(bytes, { resumable: false, gzip: true, metadata: { contentType:'application/json', cacheControl:'no-store' } });
-      files.push({ fileName, sha256:createHash('sha256').update(bytes).digest('hex'), collection });
-      snapshot.forEach(item => { cursor = item.key; });
-      if (snapshot.numChildren() < 100) break;
-    } while (cursor);
+    if (collection === 'companies') { for (const cid of await shallowKeys('companies')) for (const part of await shallowKeys(`companies/${cid}`)) await backupPaged(bucket, prefix, files, collection, `companies/${cid}/${part}`, BACKUP_PAGE); }
+    else if (collection === 'attendanceLedger') { for (const cid of await shallowKeys('attendanceLedger')) await backupPaged(bucket, prefix, files, collection, `attendanceLedger/${cid}`, 500); } // 500 employees per answer
+    else await backupPaged(bucket, prefix, files, collection, collection, collection === 'privatePayroll' ? 20 : 1000);
   }
   // A manifest exists only for a completed backup. Firebase Auth must be exported separately.
-  await bucket.file(`${prefix}/manifest.json`).save(JSON.stringify({ format:'basma-backup-v1', at:new Date().toISOString(), files, authIncluded:false }), { resumable:false, metadata:{contentType:'application/json',cacheControl:'no-store'} });
+  // Restore (v2): for each file in order, write its JSON at file.path with update() (restore 'update') or set() ('set').
+  await bucket.file(`${prefix}/manifest.json`).save(JSON.stringify({ format:'basma-backup-v2', at:new Date().toISOString(), files, authIncluded:false, restore:'for each file: database.ref(file.path).update(json) when file.restore is "update", else set(json)' }), { resumable:false, metadata:{contentType:'application/json',cacheControl:'no-store'} });
   console.info('backup_complete', { prefix, files:files.length });
 });
 MODULE_READY_MS = Date.now() - BOOT_AT; // v6.6: how long this file took to load (cold-start part)

@@ -58,6 +58,32 @@ async function deviceRange(from,to){
   const [records,leaves,excuses]=await Promise.all(['records','leaves','excuses'].map(col=>s.range(col,from,to)));
   return {records,leaves,excuses};
 }
+// v6.12 (launch audit): records page by page (10,000 per call) so a month of a large company is no longer refused.
+// A server without pages answers the whole range at once (no "next" field): that answer is used as it is.
+async function managerRecordsPaged(a,b){
+  const call=after=>Basma.timeout(Basma.call('managerRecords',after?{from:a,to:b,page:true,after}:{from:a,to:b,page:true}),Number(window.BASMA_MANAGER_TIMEOUT_MS)||25000,'managerRecords');
+  const first=await call(null);
+  if(!first||!Object.prototype.hasOwnProperty.call(first,'next'))return first;
+  const out={from:first.from,to:first.to,records:{...(first.records||{})},leaves:first.leaves||{},excuses:first.excuses||{}};
+  let next=first.next,pages=1;
+  while(next&&pages<200){const part=await call(next);Object.assign(out.records,part.records||{});next=part.next;pages++;}
+  if(next)throw Object.assign(new Error('عدد السجلات كبير جدًا لهذه الفترة'),{code:'too-many-pages'});
+  return out;
+}
+// v6.12 (launch audit): payroll part by part (500 employees each) for large companies, then joined. A server without
+// parts answers the whole month at once (no "parts" field): that answer is used as it is.
+async function payrollMonthParts(month,ticket){
+  const call=part=>Basma.timeout(Basma.call('managerList',{kind:'payrollMonth',month,part}),Number(window.BASMA_LIST_TIMEOUT_MS)||30000,'managerList');
+  const first=await call(0),parts=Number.isInteger(first?.parts)?first.parts:1;
+  if(parts<=1)return first;
+  const rows=[...(first.rows||[])],missing=[...(first.missing||[])];
+  for(let k=1;k<parts;k++){
+    if(ticket!==undefined&&typeof payrollTicket!=='undefined'&&ticket!==payrollTicket)break; // the manager asked for another month
+    showLoading(`جاري احتساب الرواتب... ${k+1} من ${parts}`);
+    const part=await call(k);rows.push(...(part.rows||[]));missing.push(...(part.missing||[]));
+  }
+  return {...first,rows,missing,part:undefined};
+}
 // Records, leaves and excuses for any range: the device copy (v6.0); without it, managerRecords (last 45 days only).
 async function managerRange(from,to){
   const device=await deviceRange(from,to);if(device)return device;
@@ -65,7 +91,7 @@ async function managerRange(from,to){
   if(!Number.isFinite(start)||!Number.isFinite(end)||start>end)throw Error('نطاق التاريخ غير صالح');
   while(start<=end){
     const stop=Math.min(end,start+30*86400000),a=new Date(start).toISOString().slice(0,10),b=new Date(stop).toISOString().slice(0,10),t0=Basma.clock();
-    try{const part=await closedMonth(a,b,()=>Basma.timeout(Basma.call('managerRecords',{from:a,to:b}),Number(window.BASMA_MANAGER_TIMEOUT_MS)||25000,'managerRecords'));Basma.trace(`الدالة managerRecords ${a}…${b}`,t0,true);for(const key of ['records','leaves','excuses'])Object.assign(merged[key],part[key]||{});}
+    try{const part=await closedMonth(a,b,()=>managerRecordsPaged(a,b));Basma.trace(`الدالة managerRecords ${a}…${b}`,t0,true);for(const key of ['records','leaves','excuses'])Object.assign(merged[key],part[key]||{});}
     catch(error){Basma.trace(`الدالة managerRecords ${a}…${b}`,t0,false,error?.code||'error');throw error;}
     start=stop+86400000;
   }
@@ -271,7 +297,7 @@ calculatePayroll=async function(){
   // saved after its 5-day grace and never recalculated. Earlier months keep the old calculation below, unchanged.
   if(from>=BasmaReports.RULES_FROM){
     try{
-      const result=await devicePayroll(month,from,to)||await Basma.timeout(Basma.call('managerList',{kind:'payrollMonth',month}),Number(window.BASMA_LIST_TIMEOUT_MS)||30000,'managerList');
+      const result=await devicePayroll(month,from,to)||await payrollMonthParts(month,ticket);
       if(ticket!==payrollTicket)return;
       const wh=document.getElementById('pr-wh').value,eid=document.getElementById('pr-emp').value;
       const rows=(result.rows||[]).filter(r=>(eid==='all'||r.employeeId===eid)&&(wh==='all'||ALL_EMPLOYEES[r.employeeId]?.warehouseId===wh));
@@ -280,7 +306,7 @@ calculatePayroll=async function(){
         r=>secureManagerView.details(r.days.map(d=>({...d,name:r.name,warehouseName:'',checkIn:null,checkOut:null,actualWorkMinutes:null})),`${r.name} — ${month}`));
       const stats=document.getElementById('pr-stats');stats.replaceChildren();
       for(const [label,key]of [['الرواتب المستحقة','due'],['الاستقطاع','deduction'],['الصافي','net']])stats.appendChild(secureManagerView.text('div',`${label}: ${rows.reduce((sum,r)=>sum+r[key],0).toLocaleString()}`));
-      stats.appendChild(secureManagerView.text('div',result.frozen?'🔒 شهر مغلق ومحفوظ؛ لا يُعاد احتسابه.':result.closed?`⏳ الشهر مغلق؛ تُحفظ الرواتب نهائيًا بعد ${result.graceUntil} (مهلة قرارات الإجازات).`:'📅 الشهر الحالي: الخصم على أيام عمل الشهر كله، والتأخير للعرض فقط.'));
+      stats.appendChild(secureManagerView.text('div',result.frozen?'🔒 شهر مغلق ومحفوظ؛ لا يُعاد احتسابه.':result.saving?'⏳ الشهر مغلق؛ يُحفظ نهائيًا تلقائيًا خلال الليلة.':result.closed?`⏳ الشهر مغلق؛ تُحفظ الرواتب نهائيًا بعد ${result.graceUntil} (مهلة قرارات الإجازات).`:'📅 الشهر الحالي: الخصم على أيام عمل الشهر كله، والتأخير للعرض فقط.'));
       if(result.missing?.length)stats.appendChild(secureManagerView.text('div',`⚠️ لا توجد بيانات راتب لـ: ${result.missing.join('، ')}. أدخلها من ملف الموظف ليظهر في الرواتب.`));
       document.getElementById('payroll-output').style.display='block';
     }catch(error){showToast(window.BasmaErrors?.message(error)??error.message,'error');}finally{hideLoading();}
