@@ -203,13 +203,27 @@ function dashboardError(error){
   const retry=secureManagerView.text('button','إعادة المحاولة');retry.className='modal-btn';retry.style.marginTop='10px';
   retry.addEventListener('click',()=>{retry.disabled=true;loadDashboard();});td.appendChild(retry);tr.appendChild(td);body.replaceChildren(tr);
 }
-loadDashboard=async function(){
+// v6.14 (owner, 30 Nov 2026): the dashboard refresh sends the fingerprint of the copy it shows; the server answers
+// "unchanged" (tiny) when nothing the dashboard shows has changed. The phone then keeps its copy (redrawn with the new
+// server time and badges). Any change made from this phone and the manual refresh button always load everything.
+let dashToken=null;
+window.addEventListener?.('basma-manager-mutated',()=>{dashToken=null;});
+loadDashboard=async function(force){
   const ticket=++dashboardTicket,token=managerData.capture(false),t0=Basma.clock();dashRefreshAt=Date.now();
+  const ask=force!==true&&dashToken&&lastManagerHome&&window.__basmaLiveHome?{dash:{token:dashToken}}:{};
   let home;
-  try{home=Basma.takeHome?.('managerHome')||await Basma.timeout(Basma.call('managerHome'),managerHomeTimeoutMs(),'managerHome');token.check();Basma.trace('الدالة managerHome',t0,true);}
+  try{home=Basma.takeHome?.('managerHome')||await Basma.timeout(Basma.call('managerHome',ask),managerHomeTimeoutMs(),'managerHome');token.check();Basma.trace('الدالة managerHome',t0,true);}
   catch(error){if(error?.code==='stale-manager-scope'||ticket!==dashboardTicket)return;Basma.trace('الدالة managerHome',t0,false,error?.code||'error');dashboardError(error);return;}
   if(ticket!==dashboardTicket)return;
   if(home.sync)localData.prefetch(home.sync); // v6.4: the sync came with the opening call
+  if(home.unchanged){
+    if(!lastManagerHome||!ask.dash){dashToken=null;return loadDashboard(true);} // nothing to keep: load everything
+    lastManagerHome={...lastManagerHome,serverTime:home.serverTime,date:home.date,info:{...(lastManagerHome.info||{}),...(home.info||{})},badges:home.badges,profile:home.profile||lastManagerHome.profile};
+    dashToken=home.dashToken||null;window.__basmaLiveHome=true;setDashState('');
+    renderDashboard(lastManagerHome);
+    return;
+  }
+  dashToken=home.dashToken||null;
   window.__basmaLiveHome=true;lastManagerHome=home;setDashState('');
   renderDashboard(home);
 };
@@ -469,7 +483,7 @@ async function refreshVisibleManager(){
     const run=typeof pageLoaders!=='undefined'?pageLoaders[currentPage]:null;await run?.();
   }catch(error){if(error.code!=='stale-manager-scope')showToast(window.BasmaErrors?.message(error)??error.message,'error');}
 }
-refreshCurrentPage=()=>refreshVisibleManager();
+refreshCurrentPage=()=>{dashToken=null;dashRefreshAt=0;return refreshVisibleManager();}; // v6.14: the ↻ button always loads everything
 window.addEventListener?.('focus',refreshVisibleManager);window.addEventListener?.('pageshow',refreshVisibleManager);
 document.addEventListener?.('visibilitychange',()=>{if(document.visibilityState==='visible')refreshVisibleManager();});
 setInterval(()=>{if(document.visibilityState!=='hidden')refreshVisibleManager();},600000); // v5.16: 10 min (was 5); focus/visibility still refresh
@@ -562,7 +576,7 @@ document.getElementById('local-import-file')?.addEventListener('change',async ev
 // Direct database mutations in the original manager UI must also evict cached metadata.
 for(const name of ['saveEmpSchedule','clearEmpSchedule','addWarehouse','editWH','saveWhSchedule','clearWhSchedule','whGzSave','saveTimeWindows','addHoliday','deleteHoliday','saveGeoZone','approveEmp','rejectEmp']){
   const original=window[name];if(typeof original!=='function')continue;
-  window[name]=async function(...args){managerData.invalidate();try{return await original.apply(this,args);}finally{managerData.invalidate();}};
+  window[name]=async function(...args){managerData.invalidate();dashToken=null;try{return await original.apply(this,args);}finally{managerData.invalidate();dashToken=null;}};
 }
 
 // ---- v5.10: list pages through managerList, branch changes through managerBranch (no direct database reads). ----

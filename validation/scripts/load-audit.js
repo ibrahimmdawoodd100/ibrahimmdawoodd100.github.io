@@ -224,7 +224,7 @@ async function payrollPart(cid) { // one part (500 employees) of December, real 
   if (process.env.AUDIT_MODE) { // v6.12 after-numbers only
     const companies = process.env.AUDIT_MODE === 'payroll' ? [{ id: 'L1000', size: 1000 }] : [{ id: 'L10000', size: 10000 }, { id: 'L1000', size: 1000 }, { id: 'L50', size: 50 }, ...Array.from({ length: 97 }, (_, c) => ({ id: `S${String(c).padStart(2, '0')}`, size: 20 + Math.floor(rand() * 31) }))];
     const seeded = await seed(companies); log('seeded', JSON.stringify(seeded));
-    const result = process.env.AUDIT_MODE === 'payroll' ? { payrollL1000: await payrollPart('L1000') } : await after612(process.env.AUDIT_MODE === 'backup' ? [] : ['L1000', 'L10000']);
+    const result = process.env.AUDIT_MODE === 'payroll' ? { payrollL1000: await payrollPart('L1000') } : await after612(process.env.AUDIT_MODE === 'backup' ? [] : (process.env.AUDIT_CIDS || 'L1000,L10000').split(','));
     fs.writeFileSync(path.join(OUT, `after-v6.12-${process.env.AUDIT_MODE}.json`), JSON.stringify({ at: new Date().toISOString(), seeded, ...result }, null, 2));
     log('done', JSON.stringify(result)); process.exit(0);
   }

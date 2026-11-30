@@ -25,7 +25,14 @@ const region = 'us-central1';
 const read = async path => (await db.ref(path).get()).val();
 const audit = (actor, action, target, details = {}) => db.ref('audit').push({ actor, action, target, details, at: Date.now() });
 let MODULE_READY_MS = null, firstRequest = true; // set after the whole file has loaded (end of file)
-function endpoint(roles, handler) {
+// v6.14 (owner, 30 Nov 2026): the manager dashboard skips its big reads when nothing changed. Server calls that can
+// change the EMPLOYEES carry DASH in their role list: after a successful call the company's dashboard marker changes.
+// (Today's records/leaves/excuses are covered by changeLog; settings, branches, today's leaves/excuses, badges and
+// company info are read in full for the fingerprint, so direct page writes to them are seen too.)
+const DASH = 'touch:dashboard';
+const touchDash = cid => (cid ? db.ref(`dashVersions/${cid}`).set(`${Date.now()}_${randomBytes(4).toString('hex')}`).catch(() => {}) : null);
+function endpoint(rolesIn, handler) {
+  const touches = rolesIn.includes(DASH), roles = rolesIn.filter(role => role !== DASH);
   // v5.16 cost guards: explicit 1 vCPU / 256 MiB / 80 concurrent requests (as live), max 10 instances, no min
   // instances, 30 s timeout (calls take 30-500 ms; a stuck call no longer bills 60 s).
   return onCall({ region, enforceAppCheck: true, maxInstances: 10, concurrency: 80, cpu: 1, memory: '256MiB', timeoutSeconds: 30 }, async req => {
@@ -48,6 +55,7 @@ function endpoint(roles, handler) {
       });
       if (!rate.committed) p.fail('طلبات كثيرة، حاول لاحقًا', 'resource-exhausted');
       const t3 = Date.now(), result = await handler({ uid: req.auth.uid, token: req.auth.token, member, info, employee, data: req.data || {} }), t4 = Date.now();
+      if (touches) await touchDash(member?.companyId);
       // Numbers only (no user data). On a cold instance: Node start + file load + first database reads are visible.
       if (cold || Math.random() < 0.1) try { console.log(JSON.stringify({ basmaPerf: 1, fn: (typeof process === 'object' && process.env?.K_SERVICE) || 'local', cold, processAgeMs: PROCESS_AGE_MS, moduleLoadMs: MODULE_READY_MS, sinceLoadMs: t0 - BOOT_AT - (MODULE_READY_MS || 0), accessReadMs: t1 - t0, infoReadMs: t2 - t1, rateAndContextMs: t3 - t2, handlerMs: t4 - t3, totalMs: t4 - t0 })); } catch { /* a timing line never breaks a call */ }
       return result;
@@ -99,15 +107,25 @@ exports.managerHome = endpoint(['manager'], async ({ uid, member, info, data }) 
   const syncing = data?.sync?.cursor && Number.isFinite(Number(data.sync.cursor.at)) ? syncAll(member.companyId, uid, info, { cursor: { at: Number(data.sync.cursor.at) }, lastBackupAt: data.sync.lastBackupAt }).catch(() => null) : null;
   const cid = member.companyId, stamp = Date.now(), date = p.dateParts(new Date(stamp), info.timeZone).date;
   const sameDay = (collection, field) => db.ref(`companies/${cid}/${collection}`).orderByChild(field).equalTo(date).limitToFirst(20000).get().then(s => s.val() || {});
-  const [settings, warehouses, employees, records, leaves, excuses, badges] = await Promise.all([
-    read(`companies/${cid}/settings`), read(`companies/${cid}/warehouses`), read(`companies/${cid}/employees`),
-    sameDay('records', 'dateKey'), sameDay('leaves', 'date'), sameDay('excuses', 'date'), badgesOf(cid)
-  ]);
   const pick = (value, keys) => Object.fromEntries(keys.filter(key => value?.[key] !== undefined).map(key => [key, value[key]]));
-  const staff = Object.fromEntries(Object.entries(employees || {}).map(([eid, e]) => [eid, pick(e, MANAGER_EMPLOYEE_FIELDS)]));
-  return { serverTime: Date.now(), date, companyId: cid,
-    info: pick(info, ['nameAr', 'nameEn', 'logo', 'industry', 'timeZone', 'status', 'expiresAt', 'maxEmployees', 'plan']),
-    settings: settings || {}, warehouses: warehouses || {}, employees: staff, records: Object.fromEntries(Object.entries(records || {}).map(([id, r]) => [id, pick(r, RECORD_FIELDS)])), leaves, excuses, ...(syncing ? { sync: await syncing } : {}), badges, profile: sessionOf(member, info) };
+  const infoPicked = pick(info, ['nameAr', 'nameEn', 'logo', 'industry', 'timeZone', 'status', 'expiresAt', 'maxEmployees', 'plan']);
+  // v6.14 (owner, 30 Nov 2026): skip the big reads (all employees + today's records) when nothing the dashboard shows
+  // has changed. Fingerprint = the small parts read in full (settings, branches, today's leaves/excuses, badges,
+  // company info) + the newest changeLog key (every server write to records/leaves/excuses notes one; pages cannot
+  // write records) + the employees marker (dashVersions, changed by every server call that writes employees) + the
+  // date + the hour (so anything else still reloads within the hour). Equal to the phone's -> a tiny answer.
+  const asked = typeof data?.dash?.token === 'string' ? data.dash.token : null;
+  const lastChange = () => db.ref(`changeLog/${cid}`).orderByKey().limitToLast(1).get().then(snap => { let key = null; snap.forEach(child => { key = child.key; }); return key; });
+  const [settings, warehouses, leaves, excuses, badges, changeKey, dashVersion, employees, records] = await Promise.all([
+    read(`companies/${cid}/settings`), read(`companies/${cid}/warehouses`), sameDay('leaves', 'date'), sameDay('excuses', 'date'), badgesOf(cid), lastChange(), read(`dashVersions/${cid}`),
+    asked ? null : read(`companies/${cid}/employees`), asked ? null : sameDay('records', 'dateKey')
+  ]);
+  const dashToken = createHash('sha256').update(JSON.stringify(['dash-v1', date, Math.floor(stamp / 3600000), infoPicked, settings || {}, warehouses || {}, leaves, excuses, badges, changeKey, dashVersion ?? null])).digest('base64url').slice(0, 24);
+  if (asked && asked === dashToken) return { unchanged: true, dashToken, serverTime: Date.now(), date, companyId: cid, info: infoPicked, badges, ...(syncing ? { sync: await syncing } : {}), profile: sessionOf(member, info) };
+  const [staffAll, todayRecords] = asked ? await Promise.all([read(`companies/${cid}/employees`), sameDay('records', 'dateKey')]) : [employees, records];
+  const staff = Object.fromEntries(Object.entries(staffAll || {}).map(([eid, e]) => [eid, pick(e, MANAGER_EMPLOYEE_FIELDS)]));
+  return { serverTime: Date.now(), date, companyId: cid, info: infoPicked,
+    settings: settings || {}, warehouses: warehouses || {}, employees: staff, records: Object.fromEntries(Object.entries(todayRecords || {}).map(([id, r]) => [id, pick(r, RECORD_FIELDS)])), leaves, excuses, ...(syncing ? { sync: await syncing } : {}), badges, profile: sessionOf(member, info), dashToken };
 });
 // Manager attendance records, reports, payroll and request lists through ONE call per range (no direct database
 // reads, which stall on networks where the realtime connection does not establish). Indexed queries only
@@ -354,7 +372,7 @@ exports.managerList = endpoint(['manager'], async ({ uid, member, info, data }) 
 const hhmm = value => (typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value) ? value : p.fail('وقت غير صالح', 'invalid-argument'));
 // Manager approves or rejects a pending fingerprint device. Reject = remove the credential; the employee registers
 // again (and that new device again needs approval). The employee gets a notification either way.
-exports.managerDevice = endpoint(['manager'], async ({ uid, member, data }) => {
+exports.managerDevice = endpoint(['manager', DASH], async ({ uid, member, data }) => {
   const cid = member.companyId, eid = p.key(data.employeeId);
   const entry = await read(`deviceApprovals/${cid}/${eid}`), employee = await read(`companies/${cid}/employees/${eid}`);
   if (!entry || !employee) p.fail('لا يوجد جهاز بانتظار الاعتماد لهذا الموظف', 'not-found');
@@ -494,7 +512,7 @@ function missionFields(input, { partial }) {
   else if (input.expectedTime === '') out.expectedTime = '';
   return out;
 }
-exports.managerSettings = endpoint(['manager'], async ({ uid, member, data }) => {
+exports.managerSettings = endpoint(['manager', DASH], async ({ uid, member, data }) => {
   const cid = member.companyId, settings = db.ref(`companies/${cid}/settings`);
   let target = cid;
   switch (data.action) {
@@ -697,7 +715,7 @@ exports.resetManager = endpoint(['seller'], async ({ uid, data }) => {
   await audit(uid, 'manager.reset', cid);
   return account;
 });
-exports.employeeAccount = endpoint(['manager'], async ({ uid, member, info, data }) => {
+exports.employeeAccount = endpoint(['manager', DASH], async ({ uid, member, info, data }) => {
   const cid = member.companyId, eid = p.key(data.employeeId);
   return withLock(`${cid}_${eid}`, async () => {
   const old = await read(`companies/${cid}/employees/${eid}`);
@@ -722,7 +740,7 @@ exports.employeeAccount = endpoint(['manager'], async ({ uid, member, info, data
   return result;
   });
 });
-exports.addEmployee = endpoint(['manager'], async ({ uid, member, info, data }) => {
+exports.addEmployee = endpoint(['manager', DASH], async ({ uid, member, info, data }) => {
   const cid = member.companyId, eid = db.ref().push().key;
   const employee = { name: p.text(data.name, 'الاسم'), empId: p.text(data.empId, 'رقم الموظف', 50), role: p.text(data.role, 'المسمى'), warehouseId: p.key(data.warehouseId), status: 'pending_activation', createdAt: Date.now() };
   const payroll = p.payrollValues(data);
@@ -751,7 +769,7 @@ exports.addEmployee = endpoint(['manager'], async ({ uid, member, info, data }) 
   await audit(uid, 'employee.create', `${cid}/${eid}`);
   return { employeeId: eid, ...account };
 });
-exports.disableEmployee = endpoint(['manager'], async ({ uid, member, data }) => {
+exports.disableEmployee = endpoint(['manager', DASH], async ({ uid, member, data }) => {
   const eid = p.key(data.employeeId), cid = member.companyId;
   const target = await read(`accountLinks/${cid}/employees/${eid}`);
   if (target) { await db.ref(`access/${target}/enabled`).set(false); await auth.updateUser(target, { disabled: true }); await auth.revokeRefreshTokens(target); }
@@ -777,7 +795,7 @@ exports.setEmployeePayroll = endpoint(['manager'], async ({ uid, member, data })
     return { ok:true };
   });
 });
-exports.transferEmployee = endpoint(['manager'], async ({ uid, member, data }) => {
+exports.transferEmployee = endpoint(['manager', DASH], async ({ uid, member, data }) => {
   const cid = member.companyId, eid = p.key(data.employeeId), warehouseId = p.key(data.warehouseId);
   const warehouse = await read(`companies/${cid}/warehouses/${warehouseId}`);
   if (!warehouse?.active) p.fail('الفرع غير متاح');
@@ -945,6 +963,7 @@ exports.finishWebAuthn = endpoint(['employee'], async ({ uid, member, data }) =>
       return { ...current, status: 'approved', credId: credential.id };
     });
     if (!activated.committed) { await db.ref(`credentials/${uid}`).remove(); p.fail('لم يعد التفعيل مسموحًا', 'permission-denied'); }
+    await touchDash(member.companyId); // v6.14: the employee became active: the manager dashboard must reload
     const cid = member.companyId, eid = member.employeeId, label = typeof data.deviceLabel === 'string' && data.deviceLabel.trim() ? p.text(data.deviceLabel, 'الجهاز', 80) : 'جهاز';
     await db.ref(`deviceApprovals/${cid}/${eid}`).set({ status: 'pending', credId: credential.id, uid, registeredAt: Date.now(), label });
     await deviceLog(cid, eid, 'registered', { label });
@@ -1240,9 +1259,50 @@ exports.cleanupSecurityState = onSchedule({ schedule: 'every 24 hours', region, 
   } while (cursor);
   await freezeClosedPayrolls();
   try { await purgeOldRecords(); } catch (error) { console.error('purge_failed', { code: error.code || 'internal' }); }
+  try { await purgeOldAudit(); } catch (error) { console.error('audit_purge_failed', { code: error.code || 'internal' }); } // v6.13
 });
 // Owner decision (24 Nov 2026, s1 = A + hard cap): every record older than 45 days is removed from Firebase, even if
 // the manager has not pulled it. Only accounts, settings, branches and subscription stay. Chunked; continues next day.
+// v6.13 (owner, 29 Nov 2026): audit entries are kept 45 days, like the attendance records: same start date
+// (PURGE_START), same day rule (dated before purgeCutoff = the day turning 46 is removed). The audit has no index, so
+// it is never read in one piece: two key forms, each in time order inside its key range, pages of 2,000 keys, a
+// deletion budget and a time limit per run; what is left continues the next run (missed days, first-run backlog).
+//  - push ids (time-ordered): keys before the cutoff time, each entry's own `at` checked again;
+//  - attendance_<cid>_<date>_…: per company (its own time zone), the date in the key checked again, and the
+//    entry's target must be that company. Nothing outside audit/ is touched.
+const regexSafe = text => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+async function purgeOldAudit({ budget = 50000, timeLimitMs = 120000 } = {}) {
+  const started = Date.now(), inTime = () => Date.now() - started < timeLimitMs;
+  let left = budget, deleted = 0;
+  const flush = async keys => { if (keys.length) { await db.ref().update(Object.fromEntries(keys.map(k => [`audit/${k}`, null]))); left -= keys.length; deleted += keys.length; } };
+  const pageOf = async query => { const snap = await query.limitToFirst(Math.min(2000, left)).get(), rows = []; snap.forEach(item => { rows.push([item.key, item.val()]); }); return rows; };
+  if (purgeActive('UTC')) {
+    const cutoffMs = Date.parse(`${purgeCutoff('UTC')}T00:00:00Z`), end = pushPrefix(cutoffMs);
+    for (let cursor = null; left > 0 && inTime();) {
+      let query = db.ref('audit').orderByKey(); if (cursor) query = query.startAfter(cursor); query = query.endBefore(end);
+      const rows = await pageOf(query); if (!rows.length) break;
+      cursor = rows[rows.length - 1][0];
+      await flush(rows.filter(([key, value]) => key < end && !key.startsWith('attendance_') && Number.isFinite(value?.at) && value.at < cutoffMs).map(([key]) => key));
+      if (rows.length < 2000) break;
+    }
+  }
+  const directory = (await read('companyDirectory')) || {};
+  for (const [cid, info] of Object.entries(directory)) {
+    if (left <= 0 || !inTime()) break;
+    const zone = info?.timeZone || 'UTC';
+    if (!purgeActive(zone)) continue;
+    const cutoff = purgeCutoff(zone), prefix = `attendance_${cid}_`, own = new RegExp(`^attendance_${regexSafe(cid)}_(\\d{4}-\\d{2}-\\d{2})_`);
+    for (let cursor = null; left > 0 && inTime();) {
+      let query = db.ref('audit').orderByKey(); query = cursor ? query.startAfter(cursor) : query.startAt(prefix); query = query.endBefore(`${prefix}${cutoff}`);
+      const rows = await pageOf(query); if (!rows.length) break;
+      cursor = rows[rows.length - 1][0];
+      await flush(rows.filter(([key, value]) => { const m = own.exec(key); return !!m && m[1] < cutoff && String(value?.target || '').startsWith(`${cid}/`); }).map(([key]) => key));
+      if (rows.length < 2000) break;
+    }
+  }
+  if (deleted) console.info('audit_purged', { deleted, leftBudget: left });
+  return deleted;
+}
 async function purgeOldRecords({ budget = 50000 } = {}) {
   const directory = (await read('companyDirectory')) || {};
   let left = budget;
