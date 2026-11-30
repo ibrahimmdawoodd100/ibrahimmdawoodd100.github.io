@@ -130,7 +130,7 @@ exports.managerHome = endpoint(['manager'], async ({ uid, member, info, data }) 
 // Manager attendance records, reports, payroll and request lists through ONE call per range (no direct database
 // reads, which stall on networks where the realtime connection does not establish). Indexed queries only
 // (records.dateKey, leaves/excuses.date and .status), the manager's own company only, compact record fields.
-const RECORD_FIELDS = ['empId', 'empName', 'type', 'timestamp', 'dateKey', 'warehouseId', 'warehouseName', 'locStatus', 'excuseType', 'delayMins', 'locationName', 'missionKey', 'address', 'lat', 'lng', 'accuracy'];
+const RECORD_FIELDS = ['empId', 'empName', 'type', 'timestamp', 'dateKey', 'warehouseId', 'warehouseName', 'locStatus', 'excuseType', 'delayMins', 'locationName', 'missionKey', 'address', 'lat', 'lng', 'accuracy', 'gpsFlag'];
 // v6.8 (owner, 27 Nov 2026): the readable check-in address is looked up on the EMPLOYEE'S PHONE (never by the server),
 // after the check-in is saved. This ONE setting picks the free service; switching = change it + deploy employeeHome
 // (no page rebuild: the pages allow these three hosts). Owner decision: Nominatim (OpenStreetMap), credit required.
@@ -776,6 +776,7 @@ exports.disableEmployee = endpoint(['manager', DASH], async ({ uid, member, data
   const before = await read(`companies/${cid}/employees/${eid}`);
   if (!before) p.fail('الموظف غير موجود', 'not-found');
   await db.ref(`companies/${cid}/employees/${eid}`).update({ status: 'rejected', ...(before.status !== 'rejected' ? { disabledAt: Date.now() } : {}) });
+  await bumpVersion(cid); // v6.15: an open employee app notices at its next schedule check (and at once when refused)
   // Owner decision 10: a disabled employee no longer takes a seat in the plan.
   if (before.status !== 'rejected') await db.ref(`employeeIndex/${cid}`).transaction(index => {
     if (!index?.ids) return index;
@@ -1033,7 +1034,13 @@ exports.recordAttendance = endpoint(['employee'], async ({ uid, member, info, da
     if (Number.isFinite(inAt) && Date.now() - inAt < MIN_WORK_MS) p.fail(`لا يمكن تسجيل الانصراف قبل مرور 10 دقائق على الحضور (بقي ${Math.ceil((MIN_WORK_MS - (Date.now() - inAt)) / 60000)} دقيقة)`, 'failed-precondition');
   }
   // Missions do not implicitly bypass a geofence. Configure their approved coordinates explicitly.
+  // v6.15 (owner, 30 Nov 2026): a position older than 60 s is refused (the page reads a fresh one at the press; the age is
+  // measured on the phone itself, so a wrong phone clock does not matter). Checked BEFORE the fingerprint proof is used.
+  const ageMs = data.location?.ageMs;
+  if (ageMs !== undefined && (!Number.isFinite(ageMs) || ageMs < -2000 || ageMs > 60000)) throw new p.PolicyError('failed-precondition', 'الموقع قديم أو غير صالح؛ أعد المحاولة ليُقرأ موقعك الآن', { reason: 'stale-location' });
   const coords = p.location(data.location, mission?.geoZone || zone);
+  // v6.15: REVIEW AID ONLY (never changes acceptance): weak or missing GPS signals are written on the check-in for the manager.
+  const gpsFlag = [Number.isFinite(data.location?.accuracy) ? (data.location.accuracy > 100 ? 'weak-gps' : null) : 'no-accuracy', ageMs === undefined ? 'no-age' : null].filter(Boolean).join(',');
   const proofRef = db.ref(`proofs/${uid}/${p.key(data.proof)}`);
   const used = await serverTransaction(proofRef, proof => {
     if (!proof || proof.used || proof.expiresAt <= Date.now() || proof.version !== member.version || proof.intent !== type || (proof.missionKey || null) !== missionKey) return;
@@ -1041,7 +1048,7 @@ exports.recordAttendance = endpoint(['employee'], async ({ uid, member, info, da
   });
   if (!used.committed) p.fail('إثبات البصمة غير صالح أو مستخدم', 'permission-denied');
   const eventId = type.startsWith('mission_') ? `${type}_${missionKey}` : type;
-  const event = { empId: eid, empName: employee.name, warehouseId: employee.warehouseId, warehouseName: wh.name, type, timestamp: stamp, dateKey: clock.date, ...coords, delayMins, locStatus: 'approved', locationValidation:'server_geofence', actor: uid, ...(missionKey ? { missionKey } : {}) };
+  const event = { empId: eid, empName: employee.name, warehouseId: employee.warehouseId, warehouseName: wh.name, type, timestamp: stamp, dateKey: clock.date, ...coords, ...(gpsFlag ? { gpsFlag } : {}), delayMins, locStatus: 'approved', locationValidation:'server_geofence', actor: uid, ...(missionKey ? { missionKey } : {}) };
   let conflict;
   const ledger = await serverTransaction(db.ref(`attendanceLedger/${cid}/${eid}/${clock.date}`), state => {
     if (state?.events?.[eventId]) { conflict = new p.PolicyError('already-exists', 'العملية مسجلة مسبقًا'); return; }

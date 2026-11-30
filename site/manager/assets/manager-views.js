@@ -115,6 +115,7 @@ const secureManagerView = (()=>{
     if(value.sub){const sub=text('div',value.sub);sub.style.cssText='font-size:11px;opacity:.8';td.appendChild(sub);}
     if(value.href){const a=document.createElement('a');a.href=value.href;a.target='_blank';a.rel='noopener noreferrer';a.textContent='📍 الخريطة';a.style.fontSize='11px';a.addEventListener?.('click',e=>e.stopPropagation?.());td.appendChild(a);}
     if(value.credit){const c=text('div',value.credit);c.style.cssText='font-size:9px;opacity:.6';td.appendChild(c);}
+    if(value.flag){const f=text('div',value.flag);f.className='gps-flag';f.style.cssText='font-size:10px;color:#f59e0b;font-weight:700';td.appendChild(f);} // v6.15: review aid only
     return td;
   }
   // v6.11 (owner bug): «السابق 1–1 من 1 التالي» overlapped on 360-412 px phones (three unstyled items with no gap, mixed
@@ -149,7 +150,13 @@ const secureManagerView = (()=>{
   function checkCell(row,type){
     const stamp=type==='in'?row.checkIn:row.checkOut,rec=type==='in'?row.inRecord:row.outRecord;if(!stamp)return '—';
     const branch=ALL_WAREHOUSES?.[rec?.warehouseId||row.warehouseId],p=window.BasmaAddress?.place(rec,branch);
-    return {text:time(stamp),sub:p?.text||'',href:p?.href||null,credit:p?.credit||''};
+    return {text:time(stamp),sub:p?.text||'',href:p?.href||null,credit:p?.credit||'',flag:gpsFlagText(rec?.gpsFlag)};
+  }
+  // v6.15 (owner, 30 Nov 2026): REVIEW AID ONLY. The check-in was accepted; the manager may want to look at its location.
+  function gpsFlagText(flag){
+    if(!flag)return '';
+    const why={'weak-gps':'دقة GPS ضعيفة (أكثر من 100 م)','no-accuracy':'بلا دقة GPS','no-age':'من نسخة قديمة للتطبيق'};
+    return `⚠️ للمراجعة: ${String(flag).split(',').map(x=>why[x]||x).join('، ')}`;
   }
   async function dataset(from,to,{employeeId='all',warehouseId='all'}={}) {
     const token=managerData.capture();

@@ -653,7 +653,7 @@ test.describe('a phone with the OLD version updates itself; the address box (loc
     expect((await phone.cdp.send('WebAuthn.getCredentials', { authenticatorId: phone.authenticatorId })).credentials.length, 'the fingerprint is on this phone').toBe(1);
     await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker?.controller), { timeout: 20000 }).toBe(true); // the old version is cached and in control
     await page.reload(); await expect(page.locator('#btn-checkin')).toBeVisible({ timeout: 30000 });
-    await expect(page.locator('#app-version')).toContainText('الإصدار 6.14', { timeout: 15000 });
+    await expect(page.locator('#app-version')).toContainText('الإصدار 6.15', { timeout: 15000 });
     const before = await page.locator('#app-version').innerText();
     // A NEW release appears on the server (only the service worker's version code changes, as in a real release).
     // The new release stays on the server until the END of this test (like a real release); it is restored only then.
@@ -782,3 +782,60 @@ test.describe('manager on a phone: schedule list and pager layout (local emulato
     await g.verify(page, 'manager phone layout'); await g.context.close();
   });
 });
+
+// ---------------- v6.15 (owner, 30 Nov 2026): employee app audit cases, REAL time (the page uses the server clock) ----------------
+test.describe('employee app: time boundary, return from background, walking out of the zone (local emulators)', () => {
+  test.skip(MODE !== 'emulator', 'runs against the local emulators');
+  // The next full minute at least 25 s away (windows are set in HH:MM).
+  const nextBoundary = () => { const now = Date.now(); let b = Math.ceil(now / 60000); if (b * 60000 - now < 25000) b++; return b; };
+  const waitUntil = async (page, ms) => { const left = ms - Date.now(); if (left > 0) await page.waitForTimeout(left); };
+  async function scheduleC(browser, checkIn, checkOut) {
+    const m = await managerSession(browser);
+    await m.page.evaluate(({ checkIn, checkOut }) => DB.ref(`companies/${COMPANY_ID}/employees/e2e-emp5/schedule`).set({ checkIn, checkOut }), { checkIn, checkOut });
+    await m.g.verify(m.page, 'schedule for C'); await m.g.context.close();
+  }
+  test('check-out opens at its minute by itself: no reload, no server call at the boundary', async ({ browser }) => {
+    test.setTimeout(180000);
+    const b = nextBoundary(); test.skip(((b % 1440) + 1440) % 1440 > 1430, 'too close to midnight UTC');
+    await scheduleC(browser, { from: hhmm(b - 30), to: hhmm(b) }, { from: hhmm(b), to: '23:59' });
+    const phone = await employeePhone(browser, { realPoll: true }), { page, g } = phone; // real timing (the suite speeds the schedule check up)
+    await employeeLogin(phone, FIX.accounts.employeeC, '#btn-checkin');
+    await expect(page.locator('#tw-out-status')).toContainText('يبدأ بعد', { timeout: 20000 });
+    await page.evaluate(() => { window.__noReload = true; }); await page.waitForTimeout(2500); g.resetCalls();
+    await waitUntil(page, b * 60000 + 1500);
+    await expect(page.locator('#tw-out-status')).toContainText('مفتوح', { timeout: 5000 });
+    expect(await page.evaluate(() => window.__noReload === true), 'no reload').toBe(true);
+    expect(g.calls.map(c => c.name), 'no server call at the boundary').toEqual([]);
+    await g.verify(page, 'boundary'); await g.context.close();
+  });
+  test('return from background after the time: the correct state at once, no reload', async ({ browser }) => {
+    test.setTimeout(180000);
+    const b = nextBoundary(); test.skip(((b % 1440) + 1440) % 1440 > 1430, 'too close to midnight UTC');
+    await scheduleC(browser, { from: hhmm(b - 30), to: hhmm(b) }, { from: hhmm(b), to: '23:59' });
+    const phone = await employeePhone(browser, { realPoll: true }), { page, g } = phone; // real timing (the suite speeds the schedule check up)
+    await employeeLogin(phone, FIX.accounts.employeeC, '#btn-checkin');
+    await expect(page.locator('#tw-in-status')).toContainText('مفتوح', { timeout: 20000 });
+    await page.evaluate(() => { window.__noReload = true; Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' }); document.dispatchEvent(new Event('visibilitychange')); });
+    await waitUntil(page, b * 60000 + 2000);
+    await page.evaluate(() => { Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' }); document.dispatchEvent(new Event('visibilitychange')); });
+    await expect(page.locator('#tw-in-status')).toContainText('يبدأ بعد', { timeout: 3000 });
+    await expect(page.locator('#btn-checkin')).toBeDisabled();
+    expect(await page.evaluate(() => window.__noReload === true), 'no reload').toBe(true);
+    await g.verify(page, 'background'); await g.context.close();
+  });
+  test('opened inside the zone, walks 600 m out, presses the fingerprint: the server refuses, nothing is recorded', async ({ browser }) => {
+    test.setTimeout(180000);
+    const { branch } = FIX, phone = await employeePhone(browser), { page, g } = phone;
+    await employeeLogin(phone, FIX.accounts.employeeF); await expect(page.locator('#act-emp-name')).toHaveText('e2e موظف الخروج');
+    await page.click('#act-bio-btn'); await expect(page.locator('#win-msg')).toContainText('بانتظار اعتماد المدير', { timeout: 30000 });
+    const m = await managerSession(browser); await approveDevice(m, 'e2e موظف الخروج'); await m.g.verify(m.page, 'approve F'); await m.g.context.close();
+    await expect(page.locator('#btn-checkin')).toBeEnabled({ timeout: 20000 });
+    await g.context.setGeolocation({ latitude: branch.lat + (300 + 600) / 111195, longitude: branch.lng, accuracy: 15 }); // the screen still shows the old position
+    await page.click('#btn-checkin');
+    await expect(page.locator('#toast-container')).toContainText('خارج نطاق الموقع', { timeout: 30000 });
+    await page.waitForTimeout(2000); await expect(page.locator('#stat-in')).toHaveText('—');
+    g.expectRefusal('recordAttendance', 400); // the refusal we provoked; any OTHER problem still fails
+    await g.verify(page, 'walked out'); await g.context.close();
+  });
+});
+
