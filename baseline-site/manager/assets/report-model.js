@@ -62,14 +62,14 @@
     if(employeeCount*days.length>50000)throw Error('عدد التفاصيل كبير؛ اختر موظفًا أو فترة أقصر');
     for(const leave of Object.values(leaves))if(leave.status==='approved'&&!leave.isPartial&&leave.leaveType!=='partial')leaveMap[`${leave.empId}/${leave.date}`]=leave;
     const lateExcused={};for(const excuse of Object.values(excuses))if(excuse?.status==='approved'&&excuse.type==='late')lateExcused[`${excuse.empId}/${excuse.date}`]=true;
-    const rejectedOut={};for(const excuse of Object.values(excuses))if(excuse?.status==='rejected'&&excuse.type==='no_checkout')rejectedOut[`${excuse.empId}/${excuse.date}`]=true; // v6.16.1: row 2 rejected
+    const rejectedOut={},pendingOut={};for(const excuse of Object.values(excuses)){if(excuse?.type!=='no_checkout')continue;if(excuse.status==='rejected')rejectedOut[`${excuse.empId}/${excuse.date}`]=true;if(excuse.status==='pending')pendingOut[`${excuse.empId}/${excuse.date}`]=true;} // v6.16.1 row 2 rejected; v6.16.2 pending
     for(const [eid,employee]of Object.entries(employees)) {
       if(employeeId!=='all'&&eid!==employeeId)continue;
       // v1: approved employees only. v2 dates: a disabled employee still counts for the days he was employed.
       const disabledV2=employee.status==='rejected'&&Number.isFinite(employee.disabledAt);
       if(employee.status!=='approved'&&!disabledV2)continue;
       for(const date of days) {
-        if(date>=RULES_FROM){const row=dayV2({eid,employee,date,events:groups[`${eid}/${date}`]||{},leave:leaveMap[`${eid}/${date}`],lateExcuse:!!lateExcused[`${eid}/${date}`],rejectedOut:!!rejectedOut[`${eid}/${date}`],settings,warehouses,warehouseId,timeZone,today,now});if(row)rows.push(row);continue;}
+        if(date>=RULES_FROM){const row=dayV2({eid,employee,date,events:groups[`${eid}/${date}`]||{},leave:leaveMap[`${eid}/${date}`],lateExcuse:!!lateExcused[`${eid}/${date}`],rejectedOut:!!rejectedOut[`${eid}/${date}`],pendingOut:!!pendingOut[`${eid}/${date}`],settings,warehouses,warehouseId,timeZone,today,now});if(row)rows.push(row);continue;}
         if(employee.status!=='approved')continue;
         const key=`${eid}/${date}`,events={...groups[key]};
         const anchor=events.in||events.out||events.excused;
@@ -95,7 +95,10 @@
     const m=v=>Number(v.slice(0,2))*60+Number(v.slice(3,5)),at=minutesAt(now,zone),from=m(range.from),to=m(range.to);
     return from<to?at>=to:(at>=to&&at<from);
   }
-  function dayV2({eid,employee,date,events,leave,lateExcuse,rejectedOut=false,settings,warehouses,warehouseId,timeZone,today,now=null}){
+  // v6.16.2 (owner, 1 Dec 2026): from this day on, a CLOSED day (after midnight, company time) with a check-in, no check-out
+  // and no excuse = absent and deducted. Earlier days and closed months are never recomputed.
+  const NO_CHECKOUT_ABSENT_FROM='2026-12-02';
+  function dayV2({eid,employee,date,events,leave,lateExcuse,rejectedOut=false,pendingOut=false,settings,warehouses,warehouseId,timeZone,today,now=null}){
     if(!employedOn(employee,date,timeZone))return null;
     const excuseType=events.excused?.excuseType,anchor=events.in||events.out||(['no_checkin','no_both'].includes(excuseType)?events.excused:null),home=branchOn(employee,date,timeZone),branch=anchor?.warehouseId||home;
     if(warehouseId!=='all'&&branch!==warehouseId)return null;
@@ -112,8 +115,10 @@
       excuseNote=excuseMinutes===null?'حضر بعذر — عذر عدم الانصراف (الساعات غير معروفة)':`حضر بعذر — ${(excuseMinutes/60).toFixed(1)} ساعة (من الحضور حتى الانصراف)`;
     } else if(events.in&&!checkOut&&rejectedOut){
       classification='absent';statusLabel='غائب (رُفض عذر عدم الانصراف)'; // v6.16.1 (owner table, row 2): rejected -> absent, deducted
+    } else if(events.in&&!checkOut&&!!today&&date<today&&date>=NO_CHECKOUT_ABSENT_FROM&&!pendingOut){
+      classification='absent';statusLabel='غائب — لم يسجل انصرافًا ولا عذر'; // v6.16.2 (owner): closed day, no excuse -> absent, deducted
     } else if(events.in){
-      classification='present';statusLabel=checkOut?'انصرف':noCheckout?'لم يسجل انصرافًا':'حاضر';
+      classification='present';statusLabel=checkOut?'انصرف':noCheckout?(pendingOut&&date<today?'لم يسجل انصرافًا — العذر قيد المراجعة (بلا خصم حتى يقرر المدير)':'لم يسجل انصرافًا'):'حاضر';
       if(delayMins>0){late=lateExcuse?'متأخر (بعذر)':'متأخر';statusLabel=`${statusLabel} — ${late}`;}
     } else if(excuseType==='no_both'){
       // v6.16.1 (owner table, row 3): APPROVED "no check-in and no check-out" (same day) = attended with an excuse, never deducted.

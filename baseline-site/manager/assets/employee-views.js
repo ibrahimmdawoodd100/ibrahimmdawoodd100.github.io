@@ -167,7 +167,12 @@ loadHistory=async function(){
   try{
     const snapshot=await DB.ref(`companies/${COMPANY_ID}/records`).orderByChild('empId').equalTo(EMP.id).limitToLast(200).once('value');
     const records=Object.values(snapshot.val()||{}).sort((a,b)=>(b.dateKey||b.timestamp).localeCompare(a.dateKey||a.timestamp));
+    // v6.16.2 (owner): a CLOSED day from 2 Dec 2026 with a check-in, no check-out and no approved excuse = absent (no extra read).
+    const byDay={};for(const r of records){const d=r.dateKey||BasmaReports.dateAt(r.timestamp,COMPANY_INFO.timeZone||'UTC');(byDay[d]||(byDay[d]={}))[r.type]=true;}
+    let todayKey='';try{todayKey=secureEmployeeDate();}catch{} const shown={};
     for(const record of records){
+      const day=record.dateKey||BasmaReports.dateAt(record.timestamp,COMPANY_INFO.timeZone||'UTC'),flags=byDay[day]||{};
+      if(!shown[day]){shown[day]=true;if(flags.in&&!flags.out&&!flags.excused&&day>='2026-12-02'&&todayKey&&day<todayKey){const note=document.createElement('div');note.className='today-status-card';note.style.color='var(--red)';note.textContent=`${day} — غائب: لم يسجل انصرافًا ولا عذر (إن كان لديك عذر قيد المراجعة فلا خصم حتى يقرر المدير)`;container.appendChild(note);}}
       const card=document.createElement('div');card.className='today-status-card';
       const label={in:'حضور',out:'انصراف',excused:'عذر معتمد',mission_start:'بدء مهمة',mission_end:'إنهاء مهمة',departure:'مغادرة زمنية',return:'عودة من إجازة زمنية'}[record.type]||'سجل حضور';
       const stamp=record.type==='excused'?'':new Date(record.timestamp).toLocaleTimeString('ar',{timeZone:COMPANY_INFO.timeZone||'UTC',hour:'2-digit',minute:'2-digit'});

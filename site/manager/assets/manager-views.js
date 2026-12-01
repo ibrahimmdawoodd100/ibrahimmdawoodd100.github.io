@@ -24,6 +24,17 @@ async function closedMonth(a,b,fetchPart){
 // v6.0 (owner, 24 Nov 2026): the company's records live on THIS device (encrypted IndexedDB, signed by the server).
 // Firebase keeps 45 days. Each open pulls only what is new; reports and payroll read the device copy, also offline.
 const SYNC_FAILED='تعذّرت المزامنة؛ ستُعاد تلقائيًا عند الفتح القادم. تُعرض البيانات المحفوظة على الجهاز.';
+// v6.16.3 (owner, 2 Dec 2026): DISPLAY ONLY. Today, before the employee's check-in window opens, "غائب" reads
+// "لم يبدأ الدوام بعد". The classification, counts and payroll stay exactly as they are.
+function notStartedLabels(rows,{employees={},settings={},warehouses={},today,now,timeZone='UTC'}={}){
+  if(!today||!Number.isFinite(now))return rows;
+  let at;try{const p=Object.fromEntries(new Intl.DateTimeFormat('en-GB',{timeZone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(new Date(now)).map(x=>[x.type,x.value]));at=Number(p.hour)*60+Number(p.minute);}catch{return rows;}
+  return rows.map(r=>{
+    if(r.date!==today||r.classification!=='absent'||r.statusLabel!=='غائب')return r;
+    const e=employees[r.employeeId]||{},from=(e.schedule||warehouses[e.warehouseId]?.schedule||settings||{}).checkIn?.from;
+    return from&&/^\d{2}:\d{2}/.test(from)&&at<Number(from.slice(0,2))*60+Number(from.slice(3,5))?{...r,statusLabel:'لم يبدأ الدوام بعد'}:r;
+  });
+}
 const localData=(()=>{
   let store=null,ready=null,lastSync=0,persisted=null,lastOpenBefore=null,lastError=null,prefetched=null;
   const call=(name,data)=>Basma.timeout(Basma.call(name,data),Number(window.BASMA_MANAGER_TIMEOUT_MS)||25000,name);
@@ -163,7 +174,8 @@ const secureManagerView = (()=>{
     // Two server calls at most (base is cached from managerHome); no direct database read, no clock read.
     const [base,range]=await Promise.all([managerData.base(),managerRange(from,to)]);
     token.check();ALL_EMPLOYEES=base.employees;ALL_WAREHOUSES=base.warehouses;
-    return withPlaces(BasmaReports.build({employees:base.employees,records:range.records,leaves:range.leaves,excuses:range.excuses,settings:base.settings,warehouses:typeof ALL_WAREHOUSES==='object'?ALL_WAREHOUSES:{},today:today(),from,to,employeeId,warehouseId,timeZone:COMPANY_INFO.timeZone||'UTC',now:Date.now()+(Basma.profile?.clockOffset||0)}),range.records);
+    const nowMs=Date.now()+(Basma.profile?.clockOffset||0),whs=typeof ALL_WAREHOUSES==='object'?ALL_WAREHOUSES:{};
+    return withPlaces(notStartedLabels(BasmaReports.build({employees:base.employees,records:range.records,leaves:range.leaves,excuses:range.excuses,settings:base.settings,warehouses:whs,today:today(),from,to,employeeId,warehouseId,timeZone:COMPANY_INFO.timeZone||'UTC',now:nowMs}),{employees:base.employees,settings:base.settings,warehouses:whs,today:today(),now:nowMs,timeZone:COMPANY_INFO.timeZone||'UTC'}),range.records);
   }
   function options(select,values,first) {
     const selected=select.value;select.replaceChildren();const all=text('option',first);all.value='all';select.appendChild(all);
@@ -242,11 +254,12 @@ function renderDashboard(home,{offline=false}={}){
   try{
     applyManagerHome(home,{offline});
     const rows=BasmaReports.build({employees:home.employees||{},records:home.records||{},leaves:home.leaves||{},excuses:home.excuses||{},settings:home.settings||{},warehouses:typeof ALL_WAREHOUSES==='object'?ALL_WAREHOUSES:{},today:home.date,from:home.date,to:home.date,warehouseId:dashWHFilter,timeZone:COMPANY_INFO.timeZone||'UTC',now:Date.now()+(Basma.profile?.clockOffset||0)}); // v6.16.1: 'لم يسجل انصرافًا' after the check-out time
+    const shown=notStartedLabels(rows,{employees:home.employees||{},settings:home.settings||{},warehouses:typeof ALL_WAREHOUSES==='object'?ALL_WAREHOUSES:{},today:home.date,now:Date.now()+(Basma.profile?.clockOffset||0),timeZone:COMPANY_INFO.timeZone||'UTC'}); // v6.16.3 label only
     const count=kind=>rows.filter(r=>r.classification===kind).length;
     document.getElementById('ds-total').textContent=rows.length;
     document.getElementById('ds-present').textContent=count('present')+count('excused');
     document.getElementById('ds-absent').textContent=count('absent');document.getElementById('ds-leave').textContent=count('leave');
-    secureManagerView.table('dash-tbody',rows,r=>[r.name,r.role,r.warehouseName,r.statusLabel,secureManagerView.time(r.checkIn),r.noCheckout&&!r.checkOut?'⚠️ لا انصراف':secureManagerView.time(r.checkOut),r.locationName||'—'],r=>showEmpModal(r.employeeId));
+    secureManagerView.table('dash-tbody',shown,r=>[r.name,r.role,r.warehouseName,r.statusLabel,secureManagerView.time(r.checkIn),r.noCheckout&&!r.checkOut?'⚠️ لا انصراف':secureManagerView.time(r.checkOut),r.locationName||'—'],r=>showEmpModal(r.employeeId));
     secureManagerView.filters();Basma.trace('عرض لوحة التحكم',t1,true);
   }catch(error){Basma.trace('عرض لوحة التحكم',t1,false,error?.code||'error');dashboardError(error);}
 }

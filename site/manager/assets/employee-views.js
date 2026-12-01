@@ -76,7 +76,8 @@ const secureAttendanceWindows=(()=>{
     if(waitMins&&!state.checkOut)outButton.disabled=true;
     // v6.16.1 (owner): after the check-out time ends, a check-in without check-out is shown clearly and points to the excuse.
     const noOut=!onLeave&&!holiday&&!!state.checkIn&&!state.checkOut&&!state.checkOutExcused&&windowEnded(schedule.checkOut,stamp);
-    setProfileStatus(onLeave?'في إجازة':holiday?'عطلة':noOut?'لم يسجل انصرافًا':state.statusLabel||'بانتظار الحضور',noOut?'badge-red':state.attendanceStatus==='excused_out'?'badge-blue':'badge-gray');
+    const notStarted=!onLeave&&!holiday&&!state.checkIn&&!state.checkInExcused&&shiftNotStarted(schedule.checkIn,stamp); // v6.16.3 label only
+    setProfileStatus(onLeave?'في إجازة':holiday?'عطلة':noOut?'لم يسجل انصرافًا':notStarted?'لم يبدأ دوامك بعد':state.statusLabel||'بانتظار الحضور',noOut?'badge-red':state.attendanceStatus==='excused_out'?'badge-blue':'badge-gray');
     document.getElementById('win-msg').textContent=noOut?'انتهى وقت الانصراف ولم تسجّل انصرافك؛ أرسل عذر «لم أسجل الانصراف» من صفحة الأعذار اليوم':(state.checkInExcused&&!state.checkOut?'العذر معتمد؛ يمكنك تسجيل الانصراف ضمن وقته وبالتحقق من البصمة والموقع':state.statusLabel||'سجّل حضورك ضمن نافذة الدوام')+(state.checkIn&&cache.startTime&&state.delayMins>0?` — متأخر ${state.delayMins} دقيقة`:'')+(waitMins&&!state.checkOut?` — يمكنك الانصراف بعد ${waitMins} دقيقة`:'');
     document.getElementById('tw-in-range').textContent=`${schedule.checkIn.from} — ${schedule.checkIn.to}`;document.getElementById('tw-out-range').textContent=`${schedule.checkOut.from} — ${schedule.checkOut.to}`;
     document.getElementById('tw-in-status').textContent=incoming.label;document.getElementById('tw-out-status').textContent=outgoing.label;
@@ -114,6 +115,11 @@ function windowEnded(range,stamp){
   const at=BasmaClock.parts(stamp,COMPANY_INFO.timeZone||'UTC').seconds,from=BasmaClock.seconds(range.from),to=BasmaClock.seconds(range.to);
   return from<to?at>=to:(at>=to&&at<from);
 }
+// v6.16.3 (owner): DISPLAY ONLY - today's check-in window has not opened yet (windows never cross midnight).
+function shiftNotStarted(range,stamp){
+  if(!range?.from||!Number.isFinite(stamp))return false;
+  return BasmaClock.parts(stamp,COMPANY_INFO.timeZone||'UTC').seconds<BasmaClock.seconds(range.from);
+}
 function availableExcuse(){
   try{
     const cache=secureAttendanceWindows.cache?.(),stamp=secureAttendanceWindows.now();
@@ -136,6 +142,8 @@ const EXCUSE_OPTIONS={
 if(typeof loadExcusePage==='function'){const originalExcusePage=loadExcusePage;loadExcusePage=async function(...args){
   const result=await originalExcusePage.apply(this,args);
   const late=document.getElementById('et1'),group=late?.closest?.('.radio-group'),type=availableExcuse();
+  try{const cache=secureAttendanceWindows.cache?.(),stamp=secureAttendanceWindows.now(),parts=Number.isFinite(stamp)?BasmaClock.parts(stamp,COMPANY_INFO.timeZone||'UTC'):null,t=cache?.today?.dateKey===parts?.date?cache.today:{};
+    if(cache&&!cache.onLeave&&!(cache.workDays&&!cache.workDays.includes(new Date(`${parts.date}T12:00:00Z`).getUTCDay()))&&!t.checkIn&&!t.checkInExcused&&shiftNotStarted(cache.schedule?.checkIn,stamp)){const ts=document.getElementById('excuse-ts-val');if(ts){ts.textContent='لم يبدأ دوامك بعد';ts.style.color='var(--text2)';}}}catch{} // v6.16.3 label only
   if(type==='no_checkout'){const ts=document.getElementById('excuse-ts-val');if(ts){ts.textContent='حاضر — لم يسجل انصرافًا (انتهى وقت الانصراف)';ts.style.color='var(--red)';}}
   if(group&&!document.getElementById('et0')&&type){
     const [text,help]=EXCUSE_OPTIONS[type];
