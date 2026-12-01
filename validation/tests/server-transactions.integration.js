@@ -810,7 +810,9 @@ test('EXCUSES — absence excuses are refused; a lateness excuse after a late ch
   await seed.ref(`credentials/${emp}`).set({ id: 'cred-1', publicKey: 'a2V5', counter: 0, transports: [] }); // the employee's own credential (registered before v5.15: no device entry = approved)
   await seed.ref(`access/${mgr}`).set({ role: 'manager', companyId: cid, enabled: true, version: 1, retentionConsent: 1 });
   const call = (name, uid, data) => loadServer(CURRENT).invoke(name, uid, data);
-  for (const type of ['no_checkout', 'no_both']) await assert.rejects(call('submitRequest', emp, { kind: 'excuse', type, reason: 'x' }), e => /العذر للتأخير/.test(e.message), type); // still removed (22 Nov)
+  // v6.16.1 (owner table, 1 Dec 2026): before a check-in 'no check-out' is refused; while the check-out time runs 'neither' is refused.
+  await assert.rejects(call('submitRequest', emp, { kind: 'excuse', type: 'no_checkout', reason: 'x' }), e => /لم تسجّل الحضور اليوم/.test(e.message), 'no_checkout');
+  await assert.rejects(call('submitRequest', emp, { kind: 'excuse', type: 'no_both', reason: 'x' }), e => /لم ينتهِ وقت الانصراف/.test(e.message), 'no_both');
   // v6.16 (owner, 1 Dec 2026): 'missing check-in' is back once the check-in window has closed; here it is open -> refused.
   await assert.rejects(call('submitRequest', emp, { kind: 'excuse', type: 'no_checkin', reason: 'x' }), e => /نافذة الحضور مفتوحة/.test(e.message), 'no_checkin while the window is open');
   await assert.rejects(call('submitRequest', emp, { kind: 'excuse', type: 'late', reason: 'زحمة' }), e => /بعد تسجيل حضور متأخر/.test(e.message), 'no check-in yet');
@@ -827,8 +829,8 @@ test('EXCUSES — absence excuses are refused; a lateness excuse after a late ch
     assert.equal((await call('reviewRequest', mgr, { collection: 'excuses', id, status: 'approved' })).ok, true);
     assert.equal(JSON.stringify(await get(ledgerPath)), before, 'approval changes only the label, never the attendance ledger');
   }
-  // An old-style absence excuse still pending from before cannot be approved (only rejected).
-  await seed.ref(`companies/${cid}/excuses/old1`).set({ empId: 'e1', type: 'no_both', status: 'pending', date: checkIn.date, dateSource: 'server', createdAt: Date.now(), dateTimeZone: 'UTC' });
+  // An old removed excuse type still pending from before cannot be approved (only rejected).
+  await seed.ref(`companies/${cid}/excuses/old1`).set({ empId: 'e1', type: 'absence', status: 'pending', date: checkIn.date, dateSource: 'server', createdAt: Date.now(), dateTimeZone: 'UTC' });
   await assert.rejects(call('reviewRequest', mgr, { collection: 'excuses', id: 'old1', status: 'approved' }), e => /لم يعد معتمدًا/.test(e.message));
   assert.equal((await call('reviewRequest', mgr, { collection: 'excuses', id: 'old1', status: 'rejected' })).ok, true);
 });

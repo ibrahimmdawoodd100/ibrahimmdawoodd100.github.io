@@ -73,7 +73,9 @@ const scenarios = {
   'refused: while the check-in window is open (check in instead), after a check-in, the other old types, a second excuse the same day': async file => {
     const cid = `ef${serial++}`; await company(cid);
     await assert.rejects(excuse(server(file, at('08:30')), 'e1', cid), /نافذة الحضور مفتوحة/);
-    for (const type of ['no_checkout', 'no_both']) await assert.rejects(excuse(server(file, at('09:30')), 'e1', cid, type), /العذر للتأخير/);
+    // v6.16.1 (owner table): at 09:30 (check-out time running, no check-in) 'no check-out' and 'neither' do not apply yet.
+    await assert.rejects(excuse(server(file, at('09:30')), 'e1', cid, 'no_checkout'), /لم تسجّل الحضور اليوم/);
+    await assert.rejects(excuse(server(file, at('09:30')), 'e1', cid, 'no_both'), /لم ينتهِ وقت الانصراف/);
     await server(file, at('08:40')).call('recordAttendance', `e2_${cid}`, { type: 'in', proof: 'in1', location: { ...BRANCH, accuracy: 15, ageMs: 1000 } });
     await assert.rejects(excuse(server(file, at('09:30')), 'e2', cid), /سجّلت الحضور اليوم/);
     await excuse(server(file, at('09:30')), 'e1', cid);

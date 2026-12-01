@@ -23,9 +23,9 @@ for (const [name, rm] of Object.entries(COPIES)) {
     assert.equal(r.classification, 'excused'); assert.equal(r.statusLabel, 'حاضر (بعذر)'); assert.equal(r.excuseMinutes, null);
     assert.equal(r.excuseNote, 'حضر بعذر — بلا انصراف (الساعات غير معروفة)');
   });
-  test(`${name}: rejected excuse (no record) -> absent; unchanged 22 Nov rules: no_both stays absent, late check-in stays present`, () => {
+  test(`${name}: rejected excuse (no record) -> absent; v6.16.1 owner table row 3: approved no_both = excused; late check-in stays present`, () => {
     assert.equal(day(rm, {}).classification, 'absent');
-    assert.equal(day(rm, excused('no_both', Date.parse(`${DAY}T09:30:00Z`))).classification, 'absent', 'a day with no check-in and no check-out stays absent');
+    assert.equal(day(rm, excused('no_both', Date.parse(`${DAY}T09:30:00Z`))).classification, 'excused', 'v6.16.1 (owner, 1 Dec): approved no check-in AND no check-out (same day) = attended with an excuse');
     const late = day(rm, { i: { empId: 'e1', type: 'in', timestamp: `${DAY}T08:40:00.000Z`, dateKey: DAY, warehouseId: 'w1', delayMins: 40 } });
     assert.equal(late.classification, 'present');
   });

@@ -49,7 +49,7 @@
       statusLabel:excusedOut?'انصرف (بعذر)':events.out?'انصرف':events.in?'حاضر':checkInExcused?'حاضر (بعذر)':'غائب',
       actualWorkMinutes:events.in&&events.out?Math.max(0,(Date.parse(events.out.timestamp)-Date.parse(events.in.timestamp))/60000):null};
   }
-  function build({records={},employees={},leaves={},excuses={},settings={},warehouses={},from,to,employeeId='all',warehouseId='all',timeZone='UTC',today=null}) {
+  function build({records={},employees={},leaves={},excuses={},settings={},warehouses={},from,to,employeeId='all',warehouseId='all',timeZone='UTC',today=null,now=null}) {
     const groups={},rows=[],days=dates(from,to);
     for(const record of Object.values(records)) {
       if(!record.empId||record.locStatus==='rejected'||!['in','out','excused'].includes(record.type))continue;
@@ -62,13 +62,14 @@
     if(employeeCount*days.length>50000)throw Error('عدد التفاصيل كبير؛ اختر موظفًا أو فترة أقصر');
     for(const leave of Object.values(leaves))if(leave.status==='approved'&&!leave.isPartial&&leave.leaveType!=='partial')leaveMap[`${leave.empId}/${leave.date}`]=leave;
     const lateExcused={};for(const excuse of Object.values(excuses))if(excuse?.status==='approved'&&excuse.type==='late')lateExcused[`${excuse.empId}/${excuse.date}`]=true;
+    const rejectedOut={};for(const excuse of Object.values(excuses))if(excuse?.status==='rejected'&&excuse.type==='no_checkout')rejectedOut[`${excuse.empId}/${excuse.date}`]=true; // v6.16.1: row 2 rejected
     for(const [eid,employee]of Object.entries(employees)) {
       if(employeeId!=='all'&&eid!==employeeId)continue;
       // v1: approved employees only. v2 dates: a disabled employee still counts for the days he was employed.
       const disabledV2=employee.status==='rejected'&&Number.isFinite(employee.disabledAt);
       if(employee.status!=='approved'&&!disabledV2)continue;
       for(const date of days) {
-        if(date>=RULES_FROM){const row=dayV2({eid,employee,date,events:groups[`${eid}/${date}`]||{},leave:leaveMap[`${eid}/${date}`],lateExcuse:!!lateExcused[`${eid}/${date}`],settings,warehouses,warehouseId,timeZone,today});if(row)rows.push(row);continue;}
+        if(date>=RULES_FROM){const row=dayV2({eid,employee,date,events:groups[`${eid}/${date}`]||{},leave:leaveMap[`${eid}/${date}`],lateExcuse:!!lateExcused[`${eid}/${date}`],rejectedOut:!!rejectedOut[`${eid}/${date}`],settings,warehouses,warehouseId,timeZone,today,now});if(row)rows.push(row);continue;}
         if(employee.status!=='approved')continue;
         const key=`${eid}/${date}`,events={...groups[key]};
         const anchor=events.in||events.out||events.excused;
@@ -87,17 +88,41 @@
   }
   // v2 day: present (with "late"/"no check-out" marks), approved leave (paid or unpaid), non-work day, or absent.
   // Absence cannot be excused; only an approved full-day leave covers it. Late = display only.
-  function dayV2({eid,employee,date,events,leave,lateExcuse,settings,warehouses,warehouseId,timeZone,today}){
+  // v6.16.1: has today's check-out time passed? (company time; overnight windows: from > to)
+  function minutesAt(ms,zone){const p=Object.fromEntries(new Intl.DateTimeFormat('en-GB',{timeZone:zone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(new Date(ms)).map(x=>[x.type,x.value]));return Number(p.hour)*60+Number(p.minute);}
+  function checkoutEnded(range,now,zone){
+    if(!range?.from||!range?.to||!Number.isFinite(now))return false;
+    const m=v=>Number(v.slice(0,2))*60+Number(v.slice(3,5)),at=minutesAt(now,zone),from=m(range.from),to=m(range.to);
+    return from<to?at>=to:(at>=to&&at<from);
+  }
+  function dayV2({eid,employee,date,events,leave,lateExcuse,rejectedOut=false,settings,warehouses,warehouseId,timeZone,today,now=null}){
     if(!employedOn(employee,date,timeZone))return null;
-    const anchor=events.in||events.out||(events.excused?.excuseType==='no_checkin'?events.excused:null),home=branchOn(employee,date,timeZone),branch=anchor?.warehouseId||home;
+    const excuseType=events.excused?.excuseType,anchor=events.in||events.out||(['no_checkin','no_both'].includes(excuseType)?events.excused:null),home=branchOn(employee,date,timeZone),branch=anchor?.warehouseId||home;
     if(warehouseId!=='all'&&branch!==warehouseId)return null;
     const warehouse=warehouses[home]||warehouses[employee.warehouseId],workDay=isWorkDay(settings,warehouse,employee,date);
     const checkIn=events.in?.timestamp||null,checkOut=events.out?.timestamp||null,delayMins=events.in?.delayMins||0;
-    let classification,statusLabel,late=null,excusedIn=false,excuseMinutes=null,excuseNote='';
-    if(events.in){
-      classification='present';statusLabel=checkOut?'انصرف':today&&date<today?'لم يسجل انصرافًا':'حاضر';
+    let classification,statusLabel,late=null,excusedIn=false,excusedOut=false,excuseMinutes=null,excuseNote='';
+    // v6.16.1: after today's check-out time (and on past days) a check-in without check-out shows "لم يسجل انصرافًا" (still present).
+    const sched=employee.schedule||warehouse?.schedule||settings||{},noCheckout=!!events.in&&!checkOut&&!!today&&(date<today||(date===today&&checkoutEnded(sched.checkOut,now,timeZone)));
+    if(events.in&&excuseType==='no_checkout'){
+      // v6.16.1 (owner table, row 2): APPROVED "no check-out" excuse = attended with an excuse, never deducted; the check-out
+      // fingerprint opens after the approval. Hours: check-in -> check-out (both real); none recorded yet -> unknown.
+      classification='excused';statusLabel='انصرف (بعذر)';excusedOut=!checkOut;
+      excuseMinutes=checkOut?Math.max(0,Math.round((Date.parse(checkOut)-Date.parse(checkIn))/60000)):null;
+      excuseNote=excuseMinutes===null?'حضر بعذر — عذر عدم الانصراف (الساعات غير معروفة)':`حضر بعذر — ${(excuseMinutes/60).toFixed(1)} ساعة (من الحضور حتى الانصراف)`;
+    } else if(events.in&&!checkOut&&rejectedOut){
+      classification='absent';statusLabel='غائب (رُفض عذر عدم الانصراف)'; // v6.16.1 (owner table, row 2): rejected -> absent, deducted
+    } else if(events.in){
+      classification='present';statusLabel=checkOut?'انصرف':noCheckout?'لم يسجل انصرافًا':'حاضر';
       if(delayMins>0){late=lateExcuse?'متأخر (بعذر)':'متأخر';statusLabel=`${statusLabel} — ${late}`;}
-    } else if(events.excused?.excuseType==='no_checkin'){
+    } else if(excuseType==='no_both'){
+      // v6.16.1 (owner table, row 3): APPROVED "no check-in and no check-out" (same day) = attended with an excuse, never deducted.
+      // Hours from the excuse time to a check-out if one was recorded, else unknown.
+      classification='excused';statusLabel=checkOut?'انصرف (بعذر)':'حاضر (بعذر)';excusedIn=true;excusedOut=!checkOut;
+      const sent=Number(events.excused.submittedAt),end=Date.parse(checkOut||'');
+      excuseMinutes=Number.isFinite(sent)&&Number.isFinite(end)?Math.max(0,Math.round((end-sent)/60000)):null;
+      excuseNote=excuseMinutes===null?'حضر بعذر — بلا حضور ولا انصراف (الساعات غير معروفة)':`حضر بعذر — ${(excuseMinutes/60).toFixed(1)} ساعة (من وقت العذر)`;
+    } else if(excuseType==='no_checkin'){
       // v6.16 (owner decision, 1 Dec 2026): an APPROVED "missing check-in" excuse = present (excused), never deducted.
       // Hours: the old rules computed none for these days (no check-in time), so they run from the moment the excuse was
       // SENT (the employee's arrival) to the check-out, labelled "من وقت العذر".
@@ -109,7 +134,7 @@
     else if(!workDay){classification='holiday';statusLabel='عطلة';}
     else {classification='absent';statusLabel='غائب';}
     return {employeeId:eid,name:employee.name,empId:employee.empId||'',role:employee.role||'',date,warehouseId:branch,warehouseName:anchor?.warehouseName||(home===employee.warehouseId?employee.warehouseName:warehouses[home]?.name)||employee.warehouseName||'',
-      checkIn,checkOut,checkInExcused:excusedIn,checkOutExcused:false,attendanceStatus:classification,statusLabel,late,noCheckout:!!events.in&&!checkOut&&!!today&&date<today,excuseMinutes,excuseNote,
+      checkIn,checkOut,checkInExcused:excusedIn,checkOutExcused:excusedOut,attendanceStatus:classification,statusLabel,late,noCheckout,excuseMinutes,excuseNote,
       actualWorkMinutes:checkIn&&checkOut?Math.max(0,(Date.parse(checkOut)-Date.parse(checkIn))/60000):null,classification,holiday:!workDay,workDay,
       locationName:events.in?.locationName||events.out?.locationName||'',delayMins,rules:'v2'};
   }

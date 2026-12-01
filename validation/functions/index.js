@@ -1114,22 +1114,38 @@ exports.submitRequest = endpoint(['employee'], async ({ uid, member, info, data 
     collection = 'leaves';
   } else if (data.kind === 'excuse') {
     collection = 'excuses';
-    if (data.type === 'no_checkin') {
-      // v6.16 (owner decision, 1 Dec 2026, reverses the 22 Nov decision for THIS case only): the "missing check-in" excuse.
-      // The employee arrived after the check-in window closed; the manager approves (check-out opens, present with excuse,
-      // no deduction) or rejects (check-out stays closed, absent). Same schedule/work-day/leave checks as a check-in.
+    if (['no_checkin', 'no_checkout', 'no_both'].includes(data.type)) {
+      // v6.16.1 (owner table, 1 Dec 2026). Always TODAY by the server clock (a request for any other day is refused):
+      //  1 no_checkin : no check-in, after the check-in window, while the check-out time has NOT ended (check-out can still open).
+      //  2 no_checkout: checked in, no check-out, after the check-out time ended.
+      //  3 no_both    : no check-in and no check-out, after the check-out time ended (same day only).
+      // Approved -> attended with an excuse, no deduction; rejected -> absent and deducted (report-model.js).
       const clock = p.dateParts(new Date(record.createdAt), info.timeZone);
+      if (data.date !== undefined && data.date !== clock.date) p.fail('العذر يُقدَّم في اليوم نفسه فقط', 'failed-precondition');
       const settings = await read(`companies/${cid}/settings`), wh = await read(`companies/${cid}/warehouses/${p.key(employee.warehouseId)}`);
-      const win = (employee.schedule || wh?.schedule || settings || {}).checkIn;
+      const sched = employee.schedule || wh?.schedule || settings || {}, win = sched.checkIn, out = sched.checkOut;
+      const ended = range => !!range && (p.minutes(range.from) < p.minutes(range.to) ? clock.minutes >= p.minutes(range.to) : (clock.minutes >= p.minutes(range.to) && clock.minutes < p.minutes(range.from)));
       if (!rules.isWorkDay(settings || {}, wh, employee, clock.date)) p.fail('اليوم ليس يوم عمل لك', 'failed-precondition');
       if ((await read(`fullDayLeaveIndex/${cid}/${eid}/${clock.date}`)) === true) p.fail('لديك إجازة معتمدة اليوم', 'failed-precondition');
-      if ((await read(`attendanceLedger/${cid}/${eid}/${clock.date}/events/in`))) p.fail('سجّلت الحضور اليوم؛ عذر «لم أسجل الحضور» لا ينطبق', 'failed-precondition');
-      if (win && p.insideWindow(clock.minutes, win)) p.fail('نافذة الحضور مفتوحة؛ سجّل حضورك بالبصمة الآن', 'failed-precondition');
-      if (win && p.minutes(win.from) < p.minutes(win.to) && clock.minutes < p.minutes(win.from)) p.fail('لم تبدأ نافذة الحضور بعد', 'failed-precondition');
-      Object.assign(record, { reason: p.text(data.reason, 'السبب', 2000), type: 'no_checkin', date: clock.date, dateSource: 'server', dateTimeZone: info.timeZone });
+      const events = (await read(`attendanceLedger/${cid}/${eid}/${clock.date}/events`)) || {};
+      if (events.out) p.fail('سجّلت الانصراف اليوم؛ لا يلزم عذر', 'failed-precondition');
+      if (data.type === 'no_checkin') {
+        if (events.in) p.fail('سجّلت الحضور اليوم؛ عذر «لم أسجل الحضور» لا ينطبق', 'failed-precondition');
+        if (win && p.insideWindow(clock.minutes, win)) p.fail('نافذة الحضور مفتوحة؛ سجّل حضورك بالبصمة الآن', 'failed-precondition');
+        if (win && p.minutes(win.from) < p.minutes(win.to) && clock.minutes < p.minutes(win.from)) p.fail('لم تبدأ نافذة الحضور بعد', 'failed-precondition');
+        if (ended(out)) p.fail('انتهى وقت الانصراف؛ اختر عذر «لم أسجل الحضور ولا الانصراف»', 'failed-precondition');
+      } else if (data.type === 'no_checkout') {
+        if (!events.in) p.fail('لم تسجّل الحضور اليوم؛ عذر «لم أسجل الانصراف» لا ينطبق', 'failed-precondition');
+        if (out && p.insideWindow(clock.minutes, out)) p.fail('نافذة الانصراف مفتوحة؛ سجّل انصرافك بالبصمة الآن', 'failed-precondition');
+        if (out && !ended(out)) p.fail('لم ينتهِ وقت الانصراف بعد', 'failed-precondition');
+      } else {
+        if (events.in) p.fail('سجّلت الحضور اليوم؛ اختر عذر «لم أسجل الانصراف»', 'failed-precondition');
+        if (out && !ended(out)) p.fail('لم ينتهِ وقت الانصراف بعد؛ اختر عذر «لم أسجل الحضور»', 'failed-precondition');
+      }
+      Object.assign(record, { reason: p.text(data.reason, 'السبب', 2000), type: data.type, date: clock.date, dateSource: 'server', dateTimeZone: info.timeZone });
     } else {
     // Owner decision + Q1: the other excuse is for LATENESS (today, after a late check-in). A whole absent day: approved leave only.
-    if (data.type !== 'late') p.fail('العذر للتأخير أو لعدم تسجيل الحضور فقط؛ الغياب الكامل تغطيه إجازة معتمدة مسبقًا', 'invalid-argument');
+    if (data.type !== 'late') p.fail('نوع العذر غير معروف؛ الغياب الكامل تغطيه إجازة معتمدة مسبقًا', 'invalid-argument');
     const today = p.dateParts(new Date(record.createdAt), info.timeZone).date, ledger = await read(`attendanceLedger/${cid}/${eid}/${today}`);
     if (!(ledger?.events?.in?.delayMins > 0)) p.fail('عذر التأخير يُقدَّم بعد تسجيل حضور متأخر في اليوم نفسه', 'failed-precondition');
     Object.assign(record, { reason: p.text(data.reason, 'السبب', 2000), type: 'late', delayMins: ledger.events.in.delayMins, date: today, dateSource:'server', dateTimeZone:info.timeZone });
@@ -1200,7 +1216,7 @@ exports.reviewRequest = endpoint(['manager'], async ({ uid, member, info, data }
   }
   // Owner decision + Q1: only lateness excuses can be approved (display only, no ledger change).
   // v6.16: the restored "missing check-in" excuse can be approved again (it opens the check-out through the ledger below).
-  if (data.collection === 'excuses' && data.status === 'approved' && !['late', 'no_checkin'].includes(request.type)) p.fail('هذا النوع من الأعذار لم يعد معتمدًا؛ الغياب تغطيه إجازة معتمدة مسبقًا', 'failed-precondition');
+  if (data.collection === 'excuses' && data.status === 'approved' && !['late', 'no_checkin', 'no_checkout', 'no_both'].includes(request.type)) p.fail('هذا النوع من الأعذار لم يعد معتمدًا؛ الغياب تغطيه إجازة معتمدة مسبقًا', 'failed-precondition');
   if (data.collection === 'excuses' && data.status === 'approved' && request.type !== 'late') {
     if (request.dateSource !== 'server' || !Number.isFinite(request.createdAt) || !['no_checkin','no_checkout','no_both'].includes(request.type)) p.fail('العذر القديم يحتاج إلى إعادة تقديم من النسخة الآمنة');
     const date = p.dateParts(new Date(request.createdAt), request.dateTimeZone).date;
@@ -1218,7 +1234,7 @@ exports.reviewRequest = endpoint(['manager'], async ({ uid, member, info, data }
     });
     if (!approved.committed) p.fail(denial || 'تعذر اعتماد العذر');
   }
-  if (data.collection === 'excuses' && request.type === 'no_checkin') await bumpVersion(cid); // v6.16: the open employee app notices approve/reject
+  if (data.collection === 'excuses' && ['no_checkin', 'no_checkout', 'no_both'].includes(request.type)) await bumpVersion(cid); // v6.16: the open employee app notices approve/reject
   const updates = noteChange({ [`companies/${cid}/${data.collection}/${id}/status`]: data.status }, cid, data.collection, id);
   // Server-private, date-scoped projection. Commit together with the decision;
   // retries are idempotent, other dates/employees cannot overwrite this flag.

@@ -74,8 +74,10 @@ const secureAttendanceWindows=(()=>{
     // v5.19: the server refuses a check-out within 10 minutes of the check-in; the button waits too.
     const sinceIn=state.checkIn?stamp-Date.parse(state.checkIn):Infinity,waitMins=sinceIn<600000?Math.ceil((600000-sinceIn)/60000):0;
     if(waitMins&&!state.checkOut)outButton.disabled=true;
-    setProfileStatus(onLeave?'في إجازة':holiday?'عطلة':state.statusLabel||'بانتظار الحضور',state.attendanceStatus==='excused_out'?'badge-blue':'badge-gray');
-    document.getElementById('win-msg').textContent=(state.checkInExcused&&!state.checkOut?'العذر معتمد؛ يمكنك تسجيل الانصراف ضمن وقته وبالتحقق من البصمة والموقع':state.statusLabel||'سجّل حضورك ضمن نافذة الدوام')+(state.checkIn&&cache.startTime&&state.delayMins>0?` — متأخر ${state.delayMins} دقيقة`:'')+(waitMins&&!state.checkOut?` — يمكنك الانصراف بعد ${waitMins} دقيقة`:'');
+    // v6.16.1 (owner): after the check-out time ends, a check-in without check-out is shown clearly and points to the excuse.
+    const noOut=!onLeave&&!holiday&&!!state.checkIn&&!state.checkOut&&!state.checkOutExcused&&windowEnded(schedule.checkOut,stamp);
+    setProfileStatus(onLeave?'في إجازة':holiday?'عطلة':noOut?'لم يسجل انصرافًا':state.statusLabel||'بانتظار الحضور',noOut?'badge-red':state.attendanceStatus==='excused_out'?'badge-blue':'badge-gray');
+    document.getElementById('win-msg').textContent=noOut?'انتهى وقت الانصراف ولم تسجّل انصرافك؛ أرسل عذر «لم أسجل الانصراف» من صفحة الأعذار اليوم':(state.checkInExcused&&!state.checkOut?'العذر معتمد؛ يمكنك تسجيل الانصراف ضمن وقته وبالتحقق من البصمة والموقع':state.statusLabel||'سجّل حضورك ضمن نافذة الدوام')+(state.checkIn&&cache.startTime&&state.delayMins>0?` — متأخر ${state.delayMins} دقيقة`:'')+(waitMins&&!state.checkOut?` — يمكنك الانصراف بعد ${waitMins} دقيقة`:'');
     document.getElementById('tw-in-range').textContent=`${schedule.checkIn.from} — ${schedule.checkIn.to}`;document.getElementById('tw-out-range').textContent=`${schedule.checkOut.from} — ${schedule.checkOut.to}`;
     document.getElementById('tw-in-status').textContent=incoming.label;document.getElementById('tw-out-status').textContent=outgoing.label;
     // v5.15: a fingerprint/device the manager has not approved yet cannot record attendance (the server refuses too).
@@ -104,27 +106,45 @@ const secureAttendanceWindows=(()=>{
   return {seed:home=>{seeded=home;apply(home);},updateToday,get today(){return current?.today||{};},start:()=>get().start(),refresh:()=>get().foreground(),evaluate:()=>view?.evaluate(),sync,now,ageMs:()=>mono()-loadedAt,cache:()=>current};
 })();
 loadWinStatus=()=>secureAttendanceWindows.start();
-// v6.16 (owner decision, 1 Dec 2026): the "missing check-in" excuse is back. When today's check-in window has CLOSED and
-// there is no check-in, the excuse page offers it (the server checks everything again and decides).
-function checkinClosedWithoutCheckIn(){
+// v6.16 / v6.16.1 (owner table, 1 Dec 2026): the excuse page offers the ONE excuse that applies right now (the server checks
+// everything again and decides): 1 no check-in, check-in window closed, check-out time not ended -> no_checkin;
+// 2 checked in, no check-out, check-out time ended -> no_checkout; 3 neither, check-out time ended (same day) -> no_both.
+function windowEnded(range,stamp){
+  if(!range?.from||!range?.to||!Number.isFinite(stamp))return false;
+  const at=BasmaClock.parts(stamp,COMPANY_INFO.timeZone||'UTC').seconds,from=BasmaClock.seconds(range.from),to=BasmaClock.seconds(range.to);
+  return from<to?at>=to:(at>=to&&at<from);
+}
+function availableExcuse(){
   try{
     const cache=secureAttendanceWindows.cache?.(),stamp=secureAttendanceWindows.now();
-    if(!cache||!Number.isFinite(stamp)||cache.today?.checkIn||cache.onLeave)return false;
-    const range=cache.schedule?.checkIn;if(!range?.from||!range?.to)return false;
-    const at=BasmaClock.parts(stamp,COMPANY_INFO.timeZone||'UTC').seconds,from=BasmaClock.seconds(range.from),to=BasmaClock.seconds(range.to);
-    return from<to?at>=to:(at>=to&&at<from);
-  }catch{return false;}
+    if(!cache||!Number.isFinite(stamp)||cache.onLeave)return null;
+    const parts=BasmaClock.parts(stamp,COMPANY_INFO.timeZone||'UTC'),t=cache.today?.dateKey===parts.date?cache.today:{};
+    if(cache.workDays&&!cache.workDays.includes(new Date(`${parts.date}T12:00:00Z`).getUTCDay()))return null;
+    if(t.checkOut||t.checkOutExcused||t.checkInExcused)return null;
+    const outEnded=windowEnded(cache.schedule?.checkOut,stamp);
+    if(t.checkIn)return outEnded?'no_checkout':null;
+    if(outEnded)return 'no_both';
+    return windowEnded(cache.schedule?.checkIn,stamp)?'no_checkin':null;
+  }catch{return null;}
 }
+function checkinClosedWithoutCheckIn(){return availableExcuse()==='no_checkin';}
+const EXCUSE_OPTIONS={
+  no_checkin:['🚪 وصلت بعد إغلاق بصمة الحضور (لم أسجل الحضور)','إذا وافق المدير تُفتح بصمة الانصراف ويُحسب اليوم حضورًا بعذر بلا خصم. إذا رفض تبقى بصمة الانصراف مغلقة ويُحسب اليوم غيابًا.'],
+  no_checkout:['🚪 انتهى وقت الانصراف ولم أسجل انصرافي','يُقدَّم اليوم نفسه فقط. إذا وافق المدير يُحسب اليوم حضورًا بعذر بلا خصم. إذا رفض يُحسب اليوم غيابًا ويُخصم.'],
+  no_both:['🚪 لم أسجل الحضور ولا الانصراف اليوم','يُقدَّم اليوم نفسه فقط. إذا وافق المدير يُحسب اليوم حضورًا بعذر بلا خصم. إذا رفض يُحسب اليوم غيابًا ويُخصم.']
+};
 if(typeof loadExcusePage==='function'){const originalExcusePage=loadExcusePage;loadExcusePage=async function(...args){
   const result=await originalExcusePage.apply(this,args);
-  const late=document.getElementById('et1'),group=late?.closest?.('.radio-group');
-  if(group&&!document.getElementById('et0')&&checkinClosedWithoutCheckIn()){
+  const late=document.getElementById('et1'),group=late?.closest?.('.radio-group'),type=availableExcuse();
+  if(type==='no_checkout'){const ts=document.getElementById('excuse-ts-val');if(ts){ts.textContent='حاضر — لم يسجل انصرافًا (انتهى وقت الانصراف)';ts.style.color='var(--red)';}}
+  if(group&&!document.getElementById('et0')&&type){
+    const [text,help]=EXCUSE_OPTIONS[type];
     const opt=document.createElement('div');opt.className='radio-opt';
-    const input=document.createElement('input');input.type='radio';input.name='excuse-type';input.id='et0';input.value='no_checkin';input.checked=true;
-    const label=document.createElement('label');label.htmlFor='et0';label.textContent='🚪 وصلت بعد إغلاق بصمة الحضور (لم أسجل الحضور)';
+    const input=document.createElement('input');input.type='radio';input.name='excuse-type';input.id='et0';input.value=type;input.checked=true;
+    const label=document.createElement('label');label.htmlFor='et0';label.textContent=text;
     opt.append(input,label);group.insertBefore(opt,group.firstChild);
     const hint=document.createElement('div');hint.id='et0-hint';hint.style.cssText='font-size:12px;color:var(--text2);margin-top:6px';
-    hint.textContent='إذا وافق المدير تُفتح بصمة الانصراف ويُحسب اليوم حضورًا بعذر بلا خصم. إذا رفض تبقى بصمة الانصراف مغلقة ويُحسب اليوم غيابًا.';
+    hint.textContent=help;
     group.appendChild(hint);
     for(const node of group.children||[])if(node!==hint&&/^العذر للتأخير فقط/.test(String(node.textContent||'')))node.style.display='none'; // the lateness-only hint does not apply here
   }

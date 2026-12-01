@@ -46,9 +46,10 @@ test('day status v2: present, late (display), late excused, no check-out, leave 
   assert.equal(rows['2026-12-10'].classification, 'holiday'); assert.equal(rows['2026-12-11'].classification, 'holiday', 'Friday is not a work day');
 });
 
-test('absence cannot be excused: an old-style approved excuse record does not change a v2 absent day', () => {
+test('v6.16.1 owner table row 3: an approved no check-in AND no check-out excuse (same day) = attended with an excuse; no record = absent', () => {
   const rows = build({ employees: { e1: emp() }, records: { x: { empId: 'e1', type: 'excused', excuseType: 'no_both', dateKey: '2026-12-08', timestamp: '2026-12-08T10:00:00Z' } }, from: '2026-12-08', to: '2026-12-08' });
-  assert.equal(rows[0].classification, 'absent');
+  assert.equal(rows[0].classification, 'excused');
+  assert.equal(build({ employees: { e1: emp() }, records: {}, from: '2026-12-08', to: '2026-12-08' })[0].classification, 'absent');
 });
 
 test('months before December 2026 keep the v1 rules unchanged', () => {

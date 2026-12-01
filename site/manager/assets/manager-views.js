@@ -163,7 +163,7 @@ const secureManagerView = (()=>{
     // Two server calls at most (base is cached from managerHome); no direct database read, no clock read.
     const [base,range]=await Promise.all([managerData.base(),managerRange(from,to)]);
     token.check();ALL_EMPLOYEES=base.employees;ALL_WAREHOUSES=base.warehouses;
-    return withPlaces(BasmaReports.build({employees:base.employees,records:range.records,leaves:range.leaves,excuses:range.excuses,settings:base.settings,warehouses:typeof ALL_WAREHOUSES==='object'?ALL_WAREHOUSES:{},today:today(),from,to,employeeId,warehouseId,timeZone:COMPANY_INFO.timeZone||'UTC'}),range.records);
+    return withPlaces(BasmaReports.build({employees:base.employees,records:range.records,leaves:range.leaves,excuses:range.excuses,settings:base.settings,warehouses:typeof ALL_WAREHOUSES==='object'?ALL_WAREHOUSES:{},today:today(),from,to,employeeId,warehouseId,timeZone:COMPANY_INFO.timeZone||'UTC',now:Date.now()+(Basma.profile?.clockOffset||0)}),range.records);
   }
   function options(select,values,first) {
     const selected=select.value;select.replaceChildren();const all=text('option',first);all.value='all';select.appendChild(all);
@@ -241,12 +241,12 @@ function renderDashboard(home,{offline=false}={}){
   const t1=Basma.clock();
   try{
     applyManagerHome(home,{offline});
-    const rows=BasmaReports.build({employees:home.employees||{},records:home.records||{},leaves:home.leaves||{},excuses:home.excuses||{},settings:home.settings||{},warehouses:typeof ALL_WAREHOUSES==='object'?ALL_WAREHOUSES:{},today:home.date,from:home.date,to:home.date,warehouseId:dashWHFilter,timeZone:COMPANY_INFO.timeZone||'UTC'});
+    const rows=BasmaReports.build({employees:home.employees||{},records:home.records||{},leaves:home.leaves||{},excuses:home.excuses||{},settings:home.settings||{},warehouses:typeof ALL_WAREHOUSES==='object'?ALL_WAREHOUSES:{},today:home.date,from:home.date,to:home.date,warehouseId:dashWHFilter,timeZone:COMPANY_INFO.timeZone||'UTC',now:Date.now()+(Basma.profile?.clockOffset||0)}); // v6.16.1: 'لم يسجل انصرافًا' after the check-out time
     const count=kind=>rows.filter(r=>r.classification===kind).length;
     document.getElementById('ds-total').textContent=rows.length;
     document.getElementById('ds-present').textContent=count('present')+count('excused');
     document.getElementById('ds-absent').textContent=count('absent');document.getElementById('ds-leave').textContent=count('leave');
-    secureManagerView.table('dash-tbody',rows,r=>[r.name,r.role,r.warehouseName,r.statusLabel,secureManagerView.time(r.checkIn),secureManagerView.time(r.checkOut),r.locationName||'—'],r=>showEmpModal(r.employeeId));
+    secureManagerView.table('dash-tbody',rows,r=>[r.name,r.role,r.warehouseName,r.statusLabel,secureManagerView.time(r.checkIn),r.noCheckout&&!r.checkOut?'⚠️ لا انصراف':secureManagerView.time(r.checkOut),r.locationName||'—'],r=>showEmpModal(r.employeeId));
     secureManagerView.filters();Basma.trace('عرض لوحة التحكم',t1,true);
   }catch(error){Basma.trace('عرض لوحة التحكم',t1,false,error?.code||'error');dashboardError(error);}
 }
@@ -451,7 +451,7 @@ async function loadManagerRequests(collection){
     const draw=()=>{list.replaceChildren();
       for(const row of items.slice(page*size,(page+1)*size)){
         const card=document.createElement('div');card.className='approval-card';
-        const type=collection==='leaves'?({paid:'مدفوعة',unpaid:'غير مدفوعة',sick:'مرضية',emergency:'طارئة',partial:'زمنية'}[row.leaveType]||row.leaveType):(row.type==='late'?`عذر تأخير${row.delayMins?` (${row.delayMins} دقيقة)`:''}`:({no_checkin:'لم يسجل حضورًا (وصل بعد إغلاق بصمة الحضور)',no_checkout:'لم يسجل انصرافًا (نوع قديم)',no_both:'لم يسجل الحضور والانصراف (نوع قديم)'}[row.type]||row.type));
+        const type=collection==='leaves'?({paid:'مدفوعة',unpaid:'غير مدفوعة',sick:'مرضية',emergency:'طارئة',partial:'زمنية'}[row.leaveType]||row.leaveType):(row.type==='late'?`عذر تأخير${row.delayMins?` (${row.delayMins} دقيقة)`:''}`:({no_checkin:'لم يسجل حضورًا (وصل بعد إغلاق بصمة الحضور)',no_checkout:'لم يسجل انصرافًا (انتهى وقت الانصراف)',no_both:'لم يسجل الحضور ولا الانصراف (اليوم نفسه)'}[row.type]||row.type));
         for(const line of [row.empName,row.warehouseName,row.date,type,row.isPartial||row.leaveType==='partial'?`${row.fromTime||''} – ${row.toTime||''}`:'',row.reason,({approved:'مقبول',rejected:'مرفوض',pending:'معلق'}[row.status]||row.status)])if(line)card.appendChild(secureManagerView.text('div',line));
         if(row.status==='pending')for(const [label,status]of [['قبول','approved'],['رفض','rejected']]){
           const button=secureManagerView.text('button',label);button.className='modal-btn';button.addEventListener('click',async()=>{
