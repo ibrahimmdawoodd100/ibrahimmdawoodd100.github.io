@@ -24,11 +24,10 @@ for (const [name, rm] of Object.entries(COPIES)) {
     const r = day(rm, records); assert.equal(r.classification, 'excused'); assert.match(r.excuseNote, /الساعات غير معروفة/);
     assert.equal(pay(rm, records).deduction, 0);
   });
-  test(`${name}: row 2 rejected -> absent and deducted (a forgotten check-out WITHOUT any excuse stays present, no deduction)`, () => {
+  test(`${name}: row 2 rejected -> absent and deducted`, () => {
     const records = rec('i', 'in');
     const r = day(rm, records, { excuses: excuse('no_checkout', 'rejected') });
     assert.equal(r.classification, 'absent'); assert.match(r.statusLabel, /غائب/); assert.ok(pay(rm, records, excuse('no_checkout', 'rejected')).deduction > 0);
-    const none = day(rm, records); assert.equal(none.classification, 'present'); assert.equal(none.statusLabel, 'لم يسجل انصرافًا'); assert.equal(pay(rm, records).deduction, 0);
   });
   test(`${name}: row 3 approved "no check-in and no check-out" -> attended with excuse, no deduction; rejected (no record) -> absent, deducted`, () => {
     const records = rec('x', 'excused', { excuseType: 'no_both', timestamp: T('17:40'), submittedAt: Date.parse(T('17:30')) });

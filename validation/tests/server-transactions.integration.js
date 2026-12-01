@@ -220,9 +220,10 @@ const scenarios = {
     const open = await call('2026-12-20T10:00:00Z', 'managerList', mgr, { kind: 'payrollMonth', month: '2026-12' });
     assert.equal(open.frozen, false); assert.equal(open.rows[0].workingDays, 22, 'Mon-Fri of December minus the 25th: whole month, not days so far');
     const final = await call('2027-01-10T10:00:00Z', 'managerList', mgr, { kind: 'payrollMonth', month: '2026-12' });
-    assert.equal(final.frozen, true); assert.equal(final.rows[0].absentDays, 19); assert.equal(final.rows[0].deduction, 1900); assert.equal(final.rows[0].net, 300);
+    // v6.16.2 (owner, 1 Dec 2026): 14 Dec has a check-in, no check-out and no excuse -> absent from 2 Dec (was 19 absent / 1900 / 300).
+    assert.equal(final.frozen, true); assert.equal(final.rows[0].absentDays, 20); assert.equal(final.rows[0].deduction, 2000); assert.equal(final.rows[0].net, 200);
     await seed.ref(`privatePayroll/${cid}/e1/salary`).set(9999);
-    assert.equal((await call('2027-02-10T10:00:00Z', 'managerList', mgr, { kind: 'payrollMonth', month: '2026-12' })).rows[0].net, 300, 'a frozen month is never recalculated');
+    assert.equal((await call('2027-02-10T10:00:00Z', 'managerList', mgr, { kind: 'payrollMonth', month: '2026-12' })).rows[0].net, 200, 'a frozen month is never recalculated');
   },
   'work location + permanent transfer (owner, 23 Nov 2026): special map point for one employee, reset on removal/transfer, history kept, log, fingerprint still valid': async (file, tag) => {
     const cid = `cLoc${tag}`, mgr = `locM_${tag}`, emp = `locE_${tag}`, other = `locO_${tag}`;

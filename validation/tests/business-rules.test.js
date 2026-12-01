@@ -36,8 +36,9 @@ test('day status v2: present, late (display), late excused, no check-out, leave 
   const excuses = { x1: { empId: 'e1', date: '2026-12-02', type: 'late', status: 'approved' }, x2: { empId: 'e1', date: '2026-12-01', type: 'late', status: 'rejected' } };
   const rows = Object.fromEntries(build({ employees, records, leaves, excuses, from: '2026-12-01', to: '2026-12-11' }).map(r => [r.date, r]));
   assert.equal(rows['2026-12-01'].statusLabel, 'انصرف — متأخر'); assert.equal(rows['2026-12-01'].classification, 'present');
-  assert.equal(rows['2026-12-02'].statusLabel, 'لم يسجل انصرافًا — متأخر (بعذر)', 'approved late excuse; forgotten check-out is marked, not fixed');
-  assert.equal(rows['2026-12-02'].classification, 'present', 'forgotten check-out = present, no pay cut');
+  // v6.16.2 (owner, 1 Dec 2026): from 2 Dec a closed day with a check-in, no check-out and no check-out excuse = absent (a lateness excuse does not cover it).
+  assert.equal(rows['2026-12-02'].statusLabel, 'غائب — لم يسجل انصرافًا ولا عذر', 'forgotten check-out, no check-out excuse');
+  assert.equal(rows['2026-12-02'].classification, 'absent', 'v6.16.2: forgotten check-out without excuse = absent, deducted');
   assert.equal(rows['2026-12-03'].late, null, 'no delay recorded = not late');
   assert.equal(rows['2026-12-04'].classification, 'holiday', '4 Dec 2026 is a Friday');
   assert.equal(rows['2026-12-08'].classification, 'absent', 'a work day with nothing = absent');

@@ -84,6 +84,13 @@ const scenarios = {
     const ok = await payDay(file, cid, 'e1'); assert.equal(ok.d.statusLabel, 'حاضر (بعذر)'); assert.equal(ok.extraAbsent, 0); assert.equal(ok.extraDeduction, 0);
     const no = await payDay(file, cid, 'e2'); assert.equal(no.d.statusLabel, 'غائب'); assert.equal(no.extraAbsent, 1); assert.ok(no.extraDeduction > 0);
   },
+  'v6.16.2: checked in, no check-out, NO excuse -> after midnight the server payroll counts the day absent and deducts': async file => {
+    const cid = await company();
+    await punch(file, '08:30', 'e1', cid, 'in');
+    const pay = await server(file, Date.parse('2026-12-03T10:00:00Z')).call('managerList', `mgr_${cid}`, { kind: 'payrollMonth', month: '2026-12' });
+    const row = pay.rows.find(x => x.employeeId === 'e1'), d = row.days.find(x => x.date === DAY);
+    assert.equal(d.statusLabel, 'غائب — لم يسجل انصرافًا ولا عذر'); assert.ok(row.absentDays >= 1 && row.deduction > 0);
+  },
   'row 4 (lateness, unchanged): after a late check-in; approval is a label only': async file => {
     const cid = await company();
     await punch(file, '08:30', 'e1', cid, 'in');
@@ -95,6 +102,6 @@ const scenarios = {
 };
 for (const [name, run] of Object.entries(scenarios)) {
   test(`excuse table (current code): ${name}`, async () => { await run(CURRENT); });
-  if (BEFORE && !name.startsWith('row 4') && !name.startsWith('row 1 rejected')) test(`excuse table (BEFORE the change, must FAIL): ${name}`, async () => { await assert.rejects(run(BEFORE), 'the previous code must fail this check'); });
+  if (BEFORE && !name.startsWith('row 4') && !name.startsWith('row 1 rejected') && !name.startsWith('v6.16.2')) test(`excuse table (BEFORE the change, must FAIL): ${name}`, async () => { await assert.rejects(run(BEFORE), 'the previous code must fail this check'); });
 }
 test.before(async () => { await rest('PUT', '.settings/rules', JSON.parse(fs.readFileSync(path.join(__dirname, '../database.rules.json'), 'utf8'))); });
