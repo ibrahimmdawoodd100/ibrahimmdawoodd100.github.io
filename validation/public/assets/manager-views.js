@@ -294,8 +294,12 @@ generateReport=async function(){
   }catch(error){showToast(window.BasmaErrors?.message(error)??error.message,'error');}finally{hideLoading();}
 };
 // v6.0: payroll from the device copy (same rules file). A closed month uses the server's signed snapshot pulled earlier.
+// v6.16 (owner, 1 Dec 2026): when the payroll screen OPENS, a month that is not closed is computed from a FRESH device copy:
+// one forced sync (one small call), even within the 2-minute reuse window. Later recalculations on the same screen are unchanged.
+let payrollSyncOnOpen=false;
 async function devicePayroll(month,from,to){
-  const s=await localData.open().catch(()=>null);if(!s)return null;
+  const notClosed=month>=secureManagerView.today().slice(0,7),force=notClosed&&payrollSyncOnOpen;if(notClosed)payrollSyncOnOpen=false;
+  const s=await localData.open(force).catch(()=>null);if(!s)return null;
   const saved=(await s.range('payroll',`${month}-01`,`${month}-01`))[month];
   if(saved)return {...saved,frozen:true};
   const base=await managerData.base(),zone=COMPANY_INFO.timeZone||'UTC',today=secureManagerView.today();
@@ -408,7 +412,7 @@ updateRepDates=function(){
 if(typeof pageLoaders!=='undefined'){
   pageLoaders.dash=()=>loadDashboard();pageLoaders.reports=()=>updateRepDates();
   pageLoaders.attend=()=>{const input=document.getElementById('att-date');if(!input.value)input.value=secureManagerView.today();return loadAttendance();};
-  pageLoaders.payroll=()=>{const input=document.getElementById('pr-month');if(!input.value)input.value=secureManagerView.today().slice(0,7);secureManagerView.filters();};
+  pageLoaders.payroll=()=>{payrollSyncOnOpen=true;const input=document.getElementById('pr-month');if(!input.value)input.value=secureManagerView.today().slice(0,7);secureManagerView.filters();};
 }
 
 // Central lifecycle: the cache and all subscriptions belong to this login only.

@@ -68,7 +68,7 @@
     "manager/assets/leaflet/leaflet.js": "db49d009c841f5ca34a888c96511ae936fd9f5533e90d8b2c4d57596f4e5641a",
     "manager/assets/local-store.js": "09891321bbbb5f995671ca7d763b2ea8615706fb9f6aeb9ab4cc26125bc50bed",
     "manager/assets/manager-data.js": "7a91ada56dfeced57867d600c18687f1596b16e7322c57a0b0260cbbe40fbf7b",
-    "manager/assets/manager-views.js": "d6768096d91946b8da90b00676b449a82342b3c86a95ccb273478920a0921973",
+    "manager/assets/manager-views.js": "df14f99c84428ba93eaf0231b52510284901fc72c6bf337c7443eb7621d84bb7",
     "manager/assets/manager.js": "1d29616b199ad2bd2d6c5d46be8f9e2b24c8ee7a0a3c9e8b2a6a2c3219b49f81",
     "manager/assets/report-model.js": "1e02949c4a30953b168c7269ce2c7de6db3ff9a613e08c8fd8a1a17ae67c129c",
     "manager/assets/safe-dom.js": "a9347101b27d111e21ac579e19e676c3faff52988e51c496d39ac0aa78fadb66",
@@ -78,7 +78,7 @@
     "manager/icon-manager-512.png": "92c5f11bb6dd49761fd8b40b2bbded4823b28d601d2fd1ad70fbbff5b7eee22a",
     "manager/index.html": "d8d20b23d1b9fa5339b16fc89525ade7948a90f32ec544017d5265e66d73645d",
     "manager/manifest.json": "432c2c3d035a405772782c947c413ba0ac607c514c37431a19f85c76fa737f98",
-    "manager/sw.js": "3206d36d1d05d0ece29279e73ce2beb507cd5f0af3f2ae7e996e1c5af7bebc8a",
+    "manager/sw.js": "bdead8daaa00227b68fc81e92861d1f48e5a68521ac5c65c84c49f022c5cb1fe",
     "seller.html": "54d6f2987253f6282c53c495244635e73f5b752c54de3eccd62ac6c8b6e7efb3"
   },
   "assetlinksHash": "9c91f947dd7bd94e34ca708e2db7a23e25981af8fbbb3fbbef7345668bb086f4"
