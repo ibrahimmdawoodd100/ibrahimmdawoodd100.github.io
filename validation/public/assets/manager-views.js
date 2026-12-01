@@ -323,8 +323,9 @@ calculatePayroll=async function(){
       const wh=document.getElementById('pr-wh').value,eid=document.getElementById('pr-emp').value;
       const rows=(result.rows||[]).filter(r=>(eid==='all'||r.employeeId===eid)&&(wh==='all'||ALL_EMPLOYEES[r.employeeId]?.warehouseId===wh));
       payrollData={rows,monthVal:month,workingDays:rows[0]?.workingDays||0};
-      secureManagerView.table('pr-tbody',rows,r=>[r.name,r.empId,r.salary.toLocaleString(),r.absentDays,`${r.deductPct}%`,r.deduction.toLocaleString(),r.net.toLocaleString(),'عرض الأيام'],
-        r=>secureManagerView.details(r.days.map(d=>({...d,name:r.name,warehouseName:'',checkIn:null,checkOut:null,actualWorkMinutes:null})),`${r.name} — ${month}`));
+      // v6.16: days attended with an approved "missing check-in" excuse carry a visible notice and the hours (from the excuse time).
+      secureManagerView.table('pr-tbody',rows,r=>[r.name,r.empId,r.salary.toLocaleString(),r.absentDays,`${r.deductPct}%`,r.deduction.toLocaleString(),r.net.toLocaleString(),(()=>{const n=(r.days||[]).filter(d=>d.excuseNote).length;return n?`عرض الأيام · ⚠️ حضور بعذر: ${n}`:'عرض الأيام';})()],
+        r=>secureManagerView.details(r.days.map(d=>({...d,statusLabel:d.excuseNote?`${d.statusLabel} — ${d.excuseNote}`:d.statusLabel,name:r.name,warehouseName:'',checkIn:null,checkOut:null,actualWorkMinutes:Number.isFinite(d.excuseMinutes)?d.excuseMinutes:null})),`${r.name} — ${month}`));
       const stats=document.getElementById('pr-stats');stats.replaceChildren();
       for(const [label,key]of [['الرواتب المستحقة','due'],['الاستقطاع','deduction'],['الصافي','net']])stats.appendChild(secureManagerView.text('div',`${label}: ${rows.reduce((sum,r)=>sum+r[key],0).toLocaleString()}`));
       stats.appendChild(secureManagerView.text('div',result.frozen?'🔒 شهر مغلق ومحفوظ؛ لا يُعاد احتسابه.':result.saving?'⏳ الشهر مغلق؛ يُحفظ نهائيًا تلقائيًا خلال الليلة.':result.closed?`⏳ الشهر مغلق؛ تُحفظ الرواتب نهائيًا بعد ${result.graceUntil} (مهلة قرارات الإجازات).`:'📅 الشهر الحالي: الخصم على أيام عمل الشهر كله، والتأخير للعرض فقط.'));
@@ -446,7 +447,7 @@ async function loadManagerRequests(collection){
     const draw=()=>{list.replaceChildren();
       for(const row of items.slice(page*size,(page+1)*size)){
         const card=document.createElement('div');card.className='approval-card';
-        const type=collection==='leaves'?({paid:'مدفوعة',unpaid:'غير مدفوعة',sick:'مرضية',emergency:'طارئة',partial:'زمنية'}[row.leaveType]||row.leaveType):(row.type==='late'?`عذر تأخير${row.delayMins?` (${row.delayMins} دقيقة)`:''}`:({no_checkin:'لم يسجل حضورًا (نوع قديم)',no_checkout:'لم يسجل انصرافًا (نوع قديم)',no_both:'لم يسجل الحضور والانصراف (نوع قديم)'}[row.type]||row.type));
+        const type=collection==='leaves'?({paid:'مدفوعة',unpaid:'غير مدفوعة',sick:'مرضية',emergency:'طارئة',partial:'زمنية'}[row.leaveType]||row.leaveType):(row.type==='late'?`عذر تأخير${row.delayMins?` (${row.delayMins} دقيقة)`:''}`:({no_checkin:'لم يسجل حضورًا (وصل بعد إغلاق بصمة الحضور)',no_checkout:'لم يسجل انصرافًا (نوع قديم)',no_both:'لم يسجل الحضور والانصراف (نوع قديم)'}[row.type]||row.type));
         for(const line of [row.empName,row.warehouseName,row.date,type,row.isPartial||row.leaveType==='partial'?`${row.fromTime||''} – ${row.toTime||''}`:'',row.reason,({approved:'مقبول',rejected:'مرفوض',pending:'معلق'}[row.status]||row.status)])if(line)card.appendChild(secureManagerView.text('div',line));
         if(row.status==='pending')for(const [label,status]of [['قبول','approved'],['رفض','rejected']]){
           const button=secureManagerView.text('button',label);button.className='modal-btn';button.addEventListener('click',async()=>{

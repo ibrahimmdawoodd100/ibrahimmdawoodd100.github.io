@@ -28,7 +28,7 @@
       pending=(async()=>{try{const value=await load();if(started&&current===generation)state=value;}catch(error){if(current===generation){state=null;onError(error);}}finally{pending=null;evaluate();}})();
       return pending;
     }
-    function start(){if(started)return refresh();started=true;generation++;evaluate();tick=timers.setInterval(evaluate,1000);refreshTimer=timers.setInterval(refresh,refreshMs);return refresh();}
+    function start(){if(started)return refresh();started=true;generation++;evaluate();tick=timers.setInterval(evaluate,1000);if(refreshMs>0)refreshTimer=timers.setInterval(refresh,refreshMs);return refresh();} // v6.15: refreshMs 0 = no timed reload
     function foreground(){evaluate();return refresh();}
     function stop(){started=false;generation++;timers.clearInterval(tick);timers.clearInterval(refreshTimer);timers.clearTimeout(boundary);state=null;}
     return {start,stop,refresh,evaluate,foreground};

@@ -130,7 +130,7 @@ exports.managerHome = endpoint(['manager'], async ({ uid, member, info, data }) 
 // Manager attendance records, reports, payroll and request lists through ONE call per range (no direct database
 // reads, which stall on networks where the realtime connection does not establish). Indexed queries only
 // (records.dateKey, leaves/excuses.date and .status), the manager's own company only, compact record fields.
-const RECORD_FIELDS = ['empId', 'empName', 'type', 'timestamp', 'dateKey', 'warehouseId', 'warehouseName', 'locStatus', 'excuseType', 'delayMins', 'locationName', 'missionKey', 'address', 'lat', 'lng', 'accuracy', 'gpsFlag'];
+const RECORD_FIELDS = ['empId', 'empName', 'type', 'timestamp', 'dateKey', 'warehouseId', 'warehouseName', 'locStatus', 'excuseType', 'delayMins', 'locationName', 'missionKey', 'address', 'lat', 'lng', 'accuracy', 'gpsFlag', 'submittedAt'];
 // v6.8 (owner, 27 Nov 2026): the readable check-in address is looked up on the EMPLOYEE'S PHONE (never by the server),
 // after the check-in is saved. This ONE setting picks the free service; switching = change it + deploy employeeHome
 // (no page rebuild: the pages allow these three hosts). Owner decision: Nominatim (OpenStreetMap), credit required.
@@ -186,7 +186,7 @@ const LIST_PAGES = {
 // part reads only ITS employees' records through the existing records index on empId, filtered to the month.
 const PAYROLL_PART = 500;
 const payrollCompact = r => ({ employeeId: r.employeeId, name: r.name, empId: r.empId, salary: r.salary, due: r.due, deductPct: r.deductPct, absentDays: r.absentDays, workingDays: r.workingDays, employedDays: r.employedDays, deduction: r.deduction, net: r.net,
-    days: r.days.map(d => ({ date: d.date, statusLabel: d.statusLabel, delayMins: d.delayMins || 0 })) });
+    days: r.days.map(d => ({ date: d.date, statusLabel: d.statusLabel, delayMins: d.delayMins || 0, ...(d.excuseNote ? { excuseNote: d.excuseNote, excuseMinutes: d.excuseMinutes } : {}) })) }); // v6.16: notice + hours on excused days
 async function payrollBase(cid) {
   const [employees, settings, warehouses, salaries] = await Promise.all([read(`companies/${cid}/employees`), read(`companies/${cid}/settings`), read(`companies/${cid}/warehouses`), read(`privatePayroll/${cid}`)]);
   const staff = employees || {}, ids = Object.keys(staff).sort();
@@ -1114,11 +1114,26 @@ exports.submitRequest = endpoint(['employee'], async ({ uid, member, info, data 
     collection = 'leaves';
   } else if (data.kind === 'excuse') {
     collection = 'excuses';
-    // Owner decision + Q1: an excuse exists for LATENESS only (today, after a late check-in). Absence cannot be excused.
-    if (data.type !== 'late') p.fail('العذر للتأخير فقط؛ الغياب تغطيه إجازة معتمدة مسبقًا', 'invalid-argument');
+    if (data.type === 'no_checkin') {
+      // v6.16 (owner decision, 1 Dec 2026, reverses the 22 Nov decision for THIS case only): the "missing check-in" excuse.
+      // The employee arrived after the check-in window closed; the manager approves (check-out opens, present with excuse,
+      // no deduction) or rejects (check-out stays closed, absent). Same schedule/work-day/leave checks as a check-in.
+      const clock = p.dateParts(new Date(record.createdAt), info.timeZone);
+      const settings = await read(`companies/${cid}/settings`), wh = await read(`companies/${cid}/warehouses/${p.key(employee.warehouseId)}`);
+      const win = (employee.schedule || wh?.schedule || settings || {}).checkIn;
+      if (!rules.isWorkDay(settings || {}, wh, employee, clock.date)) p.fail('اليوم ليس يوم عمل لك', 'failed-precondition');
+      if ((await read(`fullDayLeaveIndex/${cid}/${eid}/${clock.date}`)) === true) p.fail('لديك إجازة معتمدة اليوم', 'failed-precondition');
+      if ((await read(`attendanceLedger/${cid}/${eid}/${clock.date}/events/in`))) p.fail('سجّلت الحضور اليوم؛ عذر «لم أسجل الحضور» لا ينطبق', 'failed-precondition');
+      if (win && p.insideWindow(clock.minutes, win)) p.fail('نافذة الحضور مفتوحة؛ سجّل حضورك بالبصمة الآن', 'failed-precondition');
+      if (win && p.minutes(win.from) < p.minutes(win.to) && clock.minutes < p.minutes(win.from)) p.fail('لم تبدأ نافذة الحضور بعد', 'failed-precondition');
+      Object.assign(record, { reason: p.text(data.reason, 'السبب', 2000), type: 'no_checkin', date: clock.date, dateSource: 'server', dateTimeZone: info.timeZone });
+    } else {
+    // Owner decision + Q1: the other excuse is for LATENESS (today, after a late check-in). A whole absent day: approved leave only.
+    if (data.type !== 'late') p.fail('العذر للتأخير أو لعدم تسجيل الحضور فقط؛ الغياب الكامل تغطيه إجازة معتمدة مسبقًا', 'invalid-argument');
     const today = p.dateParts(new Date(record.createdAt), info.timeZone).date, ledger = await read(`attendanceLedger/${cid}/${eid}/${today}`);
     if (!(ledger?.events?.in?.delayMins > 0)) p.fail('عذر التأخير يُقدَّم بعد تسجيل حضور متأخر في اليوم نفسه', 'failed-precondition');
     Object.assign(record, { reason: p.text(data.reason, 'السبب', 2000), type: 'late', delayMins: ledger.events.in.delayMins, date: today, dateSource:'server', dateTimeZone:info.timeZone });
+    }
   } else p.fail('طلب غير صالح', 'invalid-argument');
   const id = collection === 'excuses' ? `excuse_${eid}_${record.date}` : db.ref().push().key;
   if (collection === 'excuses') {
@@ -1184,7 +1199,8 @@ exports.reviewRequest = endpoint(['manager'], async ({ uid, member, info, data }
     if (!(onTime && inLeaveGrace(request.date, info.timeZone))) p.fail('الشهر مغلق؛ لا يمكن تغيير شيء فيه', 'failed-precondition');
   }
   // Owner decision + Q1: only lateness excuses can be approved (display only, no ledger change).
-  if (data.collection === 'excuses' && data.status === 'approved' && request.type !== 'late') p.fail('هذا النوع من الأعذار لم يعد معتمدًا؛ الغياب تغطيه إجازة معتمدة مسبقًا', 'failed-precondition');
+  // v6.16: the restored "missing check-in" excuse can be approved again (it opens the check-out through the ledger below).
+  if (data.collection === 'excuses' && data.status === 'approved' && !['late', 'no_checkin'].includes(request.type)) p.fail('هذا النوع من الأعذار لم يعد معتمدًا؛ الغياب تغطيه إجازة معتمدة مسبقًا', 'failed-precondition');
   if (data.collection === 'excuses' && data.status === 'approved' && request.type !== 'late') {
     if (request.dateSource !== 'server' || !Number.isFinite(request.createdAt) || !['no_checkin','no_checkout','no_both'].includes(request.type)) p.fail('العذر القديم يحتاج إلى إعادة تقديم من النسخة الآمنة');
     const date = p.dateParts(new Date(request.createdAt), request.dateTimeZone).date;
@@ -1197,11 +1213,12 @@ exports.reviewRequest = endpoint(['manager'], async ({ uid, member, info, data }
       if (state?.events?.in && ['no_checkin','no_both'].includes(request.type)) { denial='الحضور الفعلي مسجل؛ نوع العذر لا يطابق السجل'; return; }
       if (state?.events?.out && ['no_checkout','no_both'].includes(request.type)) { denial='الانصراف الفعلي مسجل؛ نوع العذر لا يطابق السجل'; return; }
       if (request.type === 'no_checkout' && !state?.events?.in) { denial='عذر عدم الانصراف يتطلب حضورًا مسجلًا'; return; }
-      const event = { type:'excused', excuseType:request.type, requestId:id, actor:uid, empId:eid, empName:employee.name, warehouseId:request.warehouseId, warehouseName:request.warehouseName, timestamp:now, dateKey:date };
+      const event = { type:'excused', excuseType:request.type, requestId:id, actor:uid, empId:eid, empName:employee.name, warehouseId:request.warehouseId, warehouseName:request.warehouseName, timestamp:now, dateKey:date, submittedAt:request.createdAt }; // v6.16: submittedAt = arrival (hours from the excuse time)
       return { ...state, revision:(state?.revision ?? Object.keys(state?.events || {}).length) + 1, events:{ ...state?.events, excused:event } };
     });
     if (!approved.committed) p.fail(denial || 'تعذر اعتماد العذر');
   }
+  if (data.collection === 'excuses' && request.type === 'no_checkin') await bumpVersion(cid); // v6.16: the open employee app notices approve/reject
   const updates = noteChange({ [`companies/${cid}/${data.collection}/${id}/status`]: data.status }, cid, data.collection, id);
   // Server-private, date-scoped projection. Commit together with the decision;
   // retries are idempotent, other dates/employees cannot overwrite this flag.

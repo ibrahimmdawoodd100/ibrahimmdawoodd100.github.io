@@ -810,7 +810,9 @@ test('EXCUSES — absence excuses are refused; a lateness excuse after a late ch
   await seed.ref(`credentials/${emp}`).set({ id: 'cred-1', publicKey: 'a2V5', counter: 0, transports: [] }); // the employee's own credential (registered before v5.15: no device entry = approved)
   await seed.ref(`access/${mgr}`).set({ role: 'manager', companyId: cid, enabled: true, version: 1, retentionConsent: 1 });
   const call = (name, uid, data) => loadServer(CURRENT).invoke(name, uid, data);
-  for (const type of ['no_checkin', 'no_checkout', 'no_both']) await assert.rejects(call('submitRequest', emp, { kind: 'excuse', type, reason: 'x' }), e => /للتأخير فقط/.test(e.message), type);
+  for (const type of ['no_checkout', 'no_both']) await assert.rejects(call('submitRequest', emp, { kind: 'excuse', type, reason: 'x' }), e => /العذر للتأخير/.test(e.message), type); // still removed (22 Nov)
+  // v6.16 (owner, 1 Dec 2026): 'missing check-in' is back once the check-in window has closed; here it is open -> refused.
+  await assert.rejects(call('submitRequest', emp, { kind: 'excuse', type: 'no_checkin', reason: 'x' }), e => /نافذة الحضور مفتوحة/.test(e.message), 'no_checkin while the window is open');
   await assert.rejects(call('submitRequest', emp, { kind: 'excuse', type: 'late', reason: 'زحمة' }), e => /بعد تسجيل حضور متأخر/.test(e.message), 'no check-in yet');
   await seed.ref(`proofs/${emp}/p1`).set({ intent: 'in', version: 1, expiresAt: Date.now() + 60000 });
   const checkIn = await call('recordAttendance', emp, { type: 'in', proof: 'p1', location: { lat: 0, lng: 0 } });

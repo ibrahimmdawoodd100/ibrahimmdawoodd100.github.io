@@ -101,9 +101,35 @@ const secureAttendanceWindows=(()=>{
   // jumped well past the monotonic clock, re-read (new server-time anchor) before showing any window state.
   let wall=Date.now(),monoAt=mono();
   if(typeof setInterval==='function')setInterval(()=>{const w=Date.now(),m=mono();if((w-wall)-(m-monoAt)>5000)foreground();wall=w;monoAt=m;},2000);
-  return {seed:home=>{seeded=home;apply(home);},updateToday,get today(){return current?.today||{};},start:()=>get().start(),refresh:()=>get().foreground(),evaluate:()=>view?.evaluate(),sync,now,ageMs:()=>mono()-loadedAt};
+  return {seed:home=>{seeded=home;apply(home);},updateToday,get today(){return current?.today||{};},start:()=>get().start(),refresh:()=>get().foreground(),evaluate:()=>view?.evaluate(),sync,now,ageMs:()=>mono()-loadedAt,cache:()=>current};
 })();
 loadWinStatus=()=>secureAttendanceWindows.start();
+// v6.16 (owner decision, 1 Dec 2026): the "missing check-in" excuse is back. When today's check-in window has CLOSED and
+// there is no check-in, the excuse page offers it (the server checks everything again and decides).
+function checkinClosedWithoutCheckIn(){
+  try{
+    const cache=secureAttendanceWindows.cache?.(),stamp=secureAttendanceWindows.now();
+    if(!cache||!Number.isFinite(stamp)||cache.today?.checkIn||cache.onLeave)return false;
+    const range=cache.schedule?.checkIn;if(!range?.from||!range?.to)return false;
+    const at=BasmaClock.parts(stamp,COMPANY_INFO.timeZone||'UTC').seconds,from=BasmaClock.seconds(range.from),to=BasmaClock.seconds(range.to);
+    return from<to?at>=to:(at>=to&&at<from);
+  }catch{return false;}
+}
+if(typeof loadExcusePage==='function'){const originalExcusePage=loadExcusePage;loadExcusePage=async function(...args){
+  const result=await originalExcusePage.apply(this,args);
+  const late=document.getElementById('et1'),group=late?.closest?.('.radio-group');
+  if(group&&!document.getElementById('et0')&&checkinClosedWithoutCheckIn()){
+    const opt=document.createElement('div');opt.className='radio-opt';
+    const input=document.createElement('input');input.type='radio';input.name='excuse-type';input.id='et0';input.value='no_checkin';input.checked=true;
+    const label=document.createElement('label');label.htmlFor='et0';label.textContent='🚪 وصلت بعد إغلاق بصمة الحضور (لم أسجل الحضور)';
+    opt.append(input,label);group.insertBefore(opt,group.firstChild);
+    const hint=document.createElement('div');hint.id='et0-hint';hint.style.cssText='font-size:12px;color:var(--text2);margin-top:6px';
+    hint.textContent='إذا وافق المدير تُفتح بصمة الانصراف ويُحسب اليوم حضورًا بعذر بلا خصم. إذا رفض تبقى بصمة الانصراف مغلقة ويُحسب اليوم غيابًا.';
+    group.appendChild(hint);
+    for(const node of group.children||[])if(node!==hint&&/^العذر للتأخير فقط/.test(String(node.textContent||'')))node.style.display='none'; // the lateness-only hint does not apply here
+  }
+  return result;
+};}
 loadTodayStats=async function(){
   const raw=secureAttendanceWindows.today,day=raw.dateKey===secureEmployeeDate()?raw:{};
   const clock=value=>new Date(value).toLocaleTimeString('ar',{timeZone:COMPANY_INFO.timeZone||'UTC',hour:'2-digit',minute:'2-digit'});

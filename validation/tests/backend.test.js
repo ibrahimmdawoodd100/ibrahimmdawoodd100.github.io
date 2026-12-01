@@ -102,7 +102,9 @@ test('company employee cap and unique IDs survive concurrent additions',async()=
 test('lateness excuse: server-dated, only after a late check-in, approval is a label only (ledger unchanged)',async()=>{
   const stamp=Date.parse('2026-12-14T09:30:00Z'),h=harness({now:stamp});h.set('companies/c1/employees/e1/status','approved');h.set('credentials/employee',{id:'credential1',publicKey:'a2V5',counter:0,transports:[]});/* own credential, registered before v5.15 (no device entry = approved) */
   h.set('companies/c1/settings/startTime','08:00');
-  for(const type of ['no_checkin','no_checkout','no_both'])await assert.rejects(()=>h.invoke('submitRequest','employee',{kind:'excuse',type,reason:'سبب'}),/للتأخير فقط/);
+  for(const type of ['no_checkout','no_both'])await assert.rejects(()=>h.invoke('submitRequest','employee',{kind:'excuse',type,reason:'سبب'}),/العذر للتأخير/); // still removed (22 Nov)
+  // v6.16 (owner, 1 Dec 2026): 'missing check-in' is back, but only once the check-in window has closed (here it is open).
+  await assert.rejects(()=>h.invoke('submitRequest','employee',{kind:'excuse',type:'no_checkin',reason:'سبب'}),/نافذة الحضور مفتوحة/);
   await assert.rejects(()=>h.invoke('submitRequest','employee',{kind:'excuse',type:'late',reason:'سبب'}),/حضور متأخر/);
   h.set('proofs/employee/p1',{intent:'in',version:1,expiresAt:stamp+60000});await h.invoke('recordAttendance','employee',{type:'in',proof:'p1',location:{lat:0,lng:0}});
   await h.invoke('submitRequest','employee',{kind:'excuse',type:'late',reason:'زحمة',date:'1900-01-01',companyId:'c2',empId:'victim'});
@@ -115,7 +117,8 @@ test('lateness excuse: server-dated, only after a late check-in, approval is a l
 test('old absence excuses, rejected, and wrong-company excuses cannot be approved and never grant check-out',async()=>{
   const h=harness();h.set('companies/c1/employees/e1/status','approved');h.set('credentials/employee',{id:'credential1',publicKey:'a2V5',counter:0,transports:[]});/* own credential, registered before v5.15 (no device entry = approved) */
   const today=new Date().toISOString().slice(0,10);
-  h.set('companies/c1/excuses/old',{empId:'e1',status:'pending',type:'no_checkin',date:today,dateSource:'server',createdAt:Date.now(),dateTimeZone:'UTC'});
+  // v6.16: 'no_checkin' can be approved again (tests/excuse-restore.integration.js); 'no_both' stays removed.
+  h.set('companies/c1/excuses/old',{empId:'e1',status:'pending',type:'no_both',date:today,dateSource:'server',createdAt:Date.now(),dateTimeZone:'UTC'});
   await assert.rejects(()=>h.invoke('reviewRequest','manager',{collection:'excuses',id:'old',status:'approved'}),/لم يعد معتمدًا/);
   await h.invoke('reviewRequest','manager',{collection:'excuses',id:'old',status:'rejected'});
   await assert.rejects(()=>h.invoke('reviewRequest','manager',{collection:'excuses',id:'old',status:'approved'}));

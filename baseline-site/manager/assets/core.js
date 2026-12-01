@@ -8,7 +8,7 @@ function basmaPref(name) {
 function basmaPrefSet(name, value) { try { localStorage.setItem(`basma.${name}`, value); localStorage.removeItem(name); } catch {} }
 function basmaPrefDel(name) { try { localStorage.removeItem(`basma.${name}`); localStorage.removeItem(name); } catch {} }
 // v6.9 (owner, 27 Nov 2026): the release name shown in the profile/account menu (with the service worker's version code).
-const BASMA_APP_VERSION = '6.14';
+const BASMA_APP_VERSION = '6.15';
 window.Basma = (() => {
   let app, profile, ready, selectedRole, persistenceMode, inflight = 0, checkinBusy = 0, lastCheckinAt = 0;
   function init(role) {
@@ -248,16 +248,21 @@ window.Basma = (() => {
   async function attendance(type, locationData, missionKey) {
     checkinBusy++;
     try {
-      const point = await getGPS();
-      point.name = locationData?.name || 'موقع الجهاز';
+      let point = await getGPS();
       const verified = await biometric('authenticate', type, missionKey);
-      return await call('recordAttendance', { type, proof: verified.proof, location: point, ...(missionKey ? { missionKey } : {}) });
+      // v6.15: the server refuses a position older than 60 s. If the fingerprint step took long, read the position again.
+      if (Date.now() - point.fixAt > 45000) point = await getGPS();
+      const location = { lat: point.lat, lng: point.lng, accuracy: point.accuracy, name: locationData?.name || 'موقع الجهاز', ageMs: Math.max(0, Date.now() - point.fixAt) };
+      return await call('recordAttendance', { type, proof: verified.proof, location, ...(missionKey ? { missionKey } : {}) });
     } finally { checkinBusy = Math.max(0, checkinBusy - 1); lastCheckinAt = Date.now(); }
   }
   function getGPS() {
     if (!navigator.geolocation) return Promise.reject(new Error('تحديد الموقع غير متاح على هذا الجهاز'));
     return new Promise((resolve, reject) => navigator.geolocation.getCurrentPosition(position => {
-      resolve({ lat:position.coords.latitude, lng:position.coords.longitude, accuracy:position.coords.accuracy });
+      // v6.15: fixAt = when the phone measured the position (its own clock, used only for the age). A browser that reports
+      // a strange timestamp is treated as "now" (maximumAge 0 below asks for a fresh position anyway).
+      const now = Date.now(), at = Number(position.timestamp), fixAt = Number.isFinite(at) && at <= now + 5000 && at >= now - 120000 ? Math.min(at, now) : now;
+      resolve({ lat:position.coords.latitude, lng:position.coords.longitude, accuracy:position.coords.accuracy, fixAt });
     }, error => reject(new Error(error.code === 1 ? 'اسمح بالوصول إلى الموقع لتسجيل الحضور' : 'تعذر تحديد الموقع؛ حاول مجددًا')), {enableHighAccuracy:true,maximumAge:0,timeout:20000}));
   }
   const snapshot = value => ({ val: () => value, exists: () => value !== null, forEach(fn) { for (const [key, item] of Object.entries(value || {})) if (fn({ key, ...snapshot(item) }) === true) return true; return false; } });

@@ -4,3 +4,15 @@ node_modules/
 .cloud-shell.env
 *credentials*.json
 *-debug.log
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+keystore.properties
+service-account*.json
+*adminsdk*.json
+*_data.json
+*_data.json.gz
+backups/

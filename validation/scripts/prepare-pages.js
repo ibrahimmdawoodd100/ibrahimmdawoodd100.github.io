@@ -80,7 +80,7 @@ function prepare(source,target,{baseSite,restoreFrom,readLive=fetchLive,revision
  const liveRef=revision();
  if(fs.existsSync(target)&&fs.readdirSync(target).length)throw Error('Use a new empty output directory; existing snapshots are never overwritten');
  if(!restoreFrom){checkPublic(path.join(source,'public'));for(const lock of ['package-lock.json','functions/package-lock.json'])if(!fs.existsSync(path.join(source,lock)))throw Error('Run npm install first: missing '+lock);}
- fs.mkdirSync(target,{recursive:true});fs.writeFileSync(path.join(target,'.gitignore'),'node_modules/\n.firebase/\n.env*\n.cloud-shell.env\n*credentials*.json\n*-debug.log\n');copyTree(baseSite,path.join(target,'baseline-site'));copyTree(baseSite,path.join(target,'site'));
+ fs.mkdirSync(target,{recursive:true});fs.writeFileSync(path.join(target,'.gitignore'),'node_modules/\n.firebase/\n.env*\n.cloud-shell.env\n*credentials*.json\n*-debug.log\n*.pem\n*.key\n*.p12\n*.pfx\n*.jks\n*.keystore\nkeystore.properties\nservice-account*.json\n*adminsdk*.json\n*_data.json\n*_data.json.gz\nbackups/\n');copyTree(baseSite,path.join(target,'baseline-site'));copyTree(baseSite,path.join(target,'site'));
  for(const name of ['manager','employee','seller.html'])fs.rmSync(path.join(target,'site',name),{recursive:true,force:true});
  if(restoreFrom){for(const name of Object.keys(inventory(restoreFrom)))if(owned(name))copyFile(path.join(restoreFrom,name),path.join(target,'site',name));}
  else{

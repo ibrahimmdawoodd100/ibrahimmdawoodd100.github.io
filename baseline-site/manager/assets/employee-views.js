@@ -23,8 +23,10 @@ getGPS=async function(){
   secureZoneCheck();secureAttendanceWindows.evaluate();
 };
 checkHoliday=function(date,settings){const day=BasmaReports.dateAt(date,COMPANY_INFO.timeZone||'UTC');return Object.values(settings?.weekendDays??[5]).includes(new Date(`${day}T12:00:00Z`).getUTCDay())||Object.values(settings?.holidays||{}).some(h=>h.date===day&&h.active!==false);};
+// v6.15: a refusal because the account is disabled or no longer allowed (server: permission-denied / signed out).
+function refusedText(error){const code=String(error?.code||'');return /permission-denied|unauthenticated/.test(code)?'لم يعد حسابك مسموحًا بالتسجيل (موقوف أو تغيّرت صلاحيته). تواصل مع المدير.':'';}
 const secureAttendanceWindows=(()=>{
-  let anchor=null,clockPending=null,view=null,seeded=null,current=null,knownVersion=null;
+  let anchor=null,clockPending=null,view=null,seeded=null,current=null,knownVersion=null,loadedAt=-Infinity,lastRefusal='';
   const mono=()=>performance.now();
   function now(){return anchor&&mono()-anchor.at<1800000?anchor.server+mono()-anchor.at:NaN;} // 30 min (sleep detector re-anchors after sleep)
   async function sync(){
@@ -36,7 +38,7 @@ const secureAttendanceWindows=(()=>{
   // trigger has written the new check-in; the attendance answer itself carries the newer state). E2E v5.12.
   const newer=(old,incoming)=>{incoming=incoming||{};if(old?.dateKey&&old.dateKey===incoming.dateKey&&(Number(old.ledgerRevision)||0)>(Number(incoming.ledgerRevision)||0))return old;if(old?.dateKey&&incoming.dateKey&&old.dateKey>incoming.dateKey)return old;if(old?.dateKey&&!incoming.dateKey&&(Number(old.ledgerRevision)||0)>0)return old;return incoming;};
   function apply(home,before=mono()){
-    const after=mono();
+    const after=mono();loadedAt=after;lastRefusal='';
     if(!Number.isFinite(home.serverTime))throw Error('تعذرت مزامنة وقت الخادم');
     anchor={server:home.serverTime+(after-before)/2,at:after};SERVER_TIME_OFFSET=anchor.server-Date.now();
     COMPANY_INFO=home.info;SETTINGS=home.settings||{};geocoderConfig=home.geocoder||null;Basma.appVersion?.().then(v=>{const el=document.getElementById('app-version');if(el)el.textContent=`الإصدار ${v}`;}).catch(()=>{});EMP={...home.employee,id:ACTIVATION_UID||EMP.id};
@@ -58,7 +60,7 @@ const secureAttendanceWindows=(()=>{
   function render(cache,stamp){
     const inButton=document.getElementById('btn-checkin'),outButton=document.getElementById('btn-checkout');
     inButton.disabled=true;outButton.disabled=true;
-    if(!cache||!Number.isFinite(stamp)){document.getElementById('win-msg').textContent='بانتظار مزامنة وقت الخادم والجدول؛ تحقق من الاتصال';return 60000;}
+    if(!cache||!Number.isFinite(stamp)){document.getElementById('win-msg').textContent=lastRefusal||'بانتظار مزامنة وقت الخادم والجدول؛ تحقق من الاتصال';return 60000;} // v6.15: a refusal stays visible
     const zone=COMPANY_INFO.timeZone||'UTC',day=BasmaClock.parts(stamp,zone).date,state=cache.today.dateKey===day?cache.today:{};
     if(cache.date!==day){get().refresh();return 1000;}
     const onLeave=cache.onLeave===true;
@@ -81,7 +83,7 @@ const secureAttendanceWindows=(()=>{
     window.basmaRenderPartial?.();
     return Math.min(incoming.nextMs,outgoing.nextMs,waitMins&&!state.checkOut?Math.max(1000,(600000-sinceIn)%60000||60000):Infinity); // re-check each minute while waiting
   }
-  function get(){if(!view)view=BasmaClock.controller({now,load,render,refreshMs:900000,onError:error=>{document.getElementById('btn-checkin').disabled=true;document.getElementById('btn-checkout').disabled=true;document.getElementById('win-msg').textContent=window.BasmaErrors?.message(error)??error.message;}});return view;}
+  function get(){if(!view)view=BasmaClock.controller({now,load,render,refreshMs:0,onError:error=>{lastRefusal=refusedText(error);document.getElementById('btn-checkin').disabled=true;document.getElementById('btn-checkout').disabled=true;document.getElementById('win-msg').textContent=refusedText(error)||(window.BasmaErrors?.message(error)??error.message);}}); /* v6.15: no 15-min reload; open, foreground, schedule change and check-in refresh */return view;}
   function foreground(){if(EMP?.id&&view)get().foreground();}
   document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')foreground();});
   for(const event of ['focus','pageshow','online','basma-attendance-settled'])window.addEventListener(event,foreground);
@@ -89,17 +91,17 @@ const secureAttendanceWindows=(()=>{
   // server call returns the company's schedule version; only a CHANGED version re-reads employeeHome.
   async function checkVersion(){
     if(!EMP?.id||!view||document.visibilityState==='hidden')return;
-    try{const value=(await Basma.timeout(Basma.call('employeeList',{kind:'version'}),20000,'employeeList')).value??0;if(knownVersion!==null&&value!==knownVersion){knownVersion=value;get().refresh();}else knownVersion=value;}catch{}
+    try{const value=(await Basma.timeout(Basma.call('employeeList',{kind:'version'}),20000,'employeeList')).value??0;if(knownVersion!==null&&value!==knownVersion){knownVersion=value;get().refresh();}else knownVersion=value;}catch(error){if(refusedText(error))get().refresh();} // v6.15: refused (disabled) -> reload shows why
   }
   // v5.16 cost: every 3 min +-30 s (jitter spreads load), only while visible; focus/online/wake re-read at once.
-  const pollEvery=()=>{const base=Number(window.BASMA_VERSION_POLL_MS)||180000;return base+(window.BASMA_VERSION_POLL_MS?0:Math.round((Math.random()-0.5)*60000));};
+  const pollEvery=()=>{const base=Number(window.BASMA_VERSION_POLL_MS)||600000; /* v6.15: 10 min (was 3), only while visible */return base+(window.BASMA_VERSION_POLL_MS?0:Math.round((Math.random()-0.5)*60000));};
   const schedulePoll=()=>{if(typeof setTimeout==='function')setTimeout(async()=>{await checkVersion();schedulePoll();},pollEvery());};
   schedulePoll();
   // Phone sleep: performance.now() may stop while asleep, so the server-anchored clock would lag. If wall-clock time
   // jumped well past the monotonic clock, re-read (new server-time anchor) before showing any window state.
   let wall=Date.now(),monoAt=mono();
   if(typeof setInterval==='function')setInterval(()=>{const w=Date.now(),m=mono();if((w-wall)-(m-monoAt)>5000)foreground();wall=w;monoAt=m;},2000);
-  return {seed:home=>{seeded=home;apply(home);},updateToday,get today(){return current?.today||{};},start:()=>get().start(),refresh:()=>get().foreground(),evaluate:()=>view?.evaluate(),sync,now};
+  return {seed:home=>{seeded=home;apply(home);},updateToday,get today(){return current?.today||{};},start:()=>get().start(),refresh:()=>get().foreground(),evaluate:()=>view?.evaluate(),sync,now,ageMs:()=>mono()-loadedAt};
 })();
 loadWinStatus=()=>secureAttendanceWindows.start();
 loadTodayStats=async function(){

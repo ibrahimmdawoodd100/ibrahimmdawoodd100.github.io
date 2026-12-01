@@ -653,7 +653,7 @@ test.describe('a phone with the OLD version updates itself; the address box (loc
     expect((await phone.cdp.send('WebAuthn.getCredentials', { authenticatorId: phone.authenticatorId })).credentials.length, 'the fingerprint is on this phone').toBe(1);
     await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker?.controller), { timeout: 20000 }).toBe(true); // the old version is cached and in control
     await page.reload(); await expect(page.locator('#btn-checkin')).toBeVisible({ timeout: 30000 });
-    await expect(page.locator('#app-version')).toContainText('الإصدار 6.15', { timeout: 15000 });
+    await expect(page.locator('#app-version')).toContainText('الإصدار 6.16', { timeout: 15000 });
     const before = await page.locator('#app-version').innerText();
     // A NEW release appears on the server (only the service worker's version code changes, as in a real release).
     // The new release stays on the server until the END of this test (like a real release); it is restored only then.
@@ -836,6 +836,53 @@ test.describe('employee app: time boundary, return from background, walking out 
     await page.waitForTimeout(2000); await expect(page.locator('#stat-in')).toHaveText('—');
     g.expectRefusal('recordAttendance', 400); // the refusal we provoked; any OTHER problem still fails
     await g.verify(page, 'walked out'); await g.context.close();
+  });
+});
+
+// ---------------- v6.16 (owner decision, 1 Dec 2026): the restored "missing check-in" excuse, REAL time ----------------
+test.describe('restored missing check-in excuse (local emulators)', () => {
+  test.skip(MODE !== 'emulator', 'runs against the local emulators');
+  test('check-in closed: excuse -> approved = check-out opens, present with notice + hours; rejected = stays closed, absent and deducted', async ({ browser }) => {
+    test.setTimeout(300000);
+    const now = Math.floor(Date.now() / 60000), dayMin = ((now % 1440) + 1440) % 1440;
+    test.skip(dayMin < 70 || dayMin > 1430, 'too close to midnight UTC');
+    const ci = { from: hhmm(now - 60), to: hhmm(now - 1) }, co = { from: hhmm(now - 1), to: '23:59' }; // check-in closed 1 min ago, check-out open
+    const m = await managerSession(browser);
+    await m.page.evaluate(({ ci, co }) => Promise.all(['e2e-emp9', 'e2e-emp10'].map(e => DB.ref(`companies/${COMPANY_ID}/employees/${e}/schedule`).set({ checkIn: ci, checkOut: co }))), { ci, co });
+    // G: registers his fingerprint (main flow), the manager approves the device; H already has one.
+    const g = await employeePhone(browser), h = await employeePhone(browser);
+    await employeeLogin(g, FIX.accounts.employeeG); await g.page.click('#act-bio-btn'); await expect(g.page.locator('#win-msg')).toContainText('بانتظار اعتماد المدير', { timeout: 30000 });
+    await approveDevice(m, 'e2e موظف العذر المقبول');
+    await employeeLogin(h, FIX.accounts.employeeH, '#btn-checkin');
+    for (const [p, label] of [[g, 'G'], [h, 'H']]) {
+      await expect(p.page.locator('#btn-checkin')).toBeDisabled({ timeout: 20000 }); await expect(p.page.locator('#btn-checkout')).toBeDisabled(); // fingerprint closed, no check-in
+      await show(p.page, 'showTab', 'excuse');
+      await expect(p.page.locator('#et0')).toBeChecked({ timeout: 15000 });
+      await p.page.fill('#excuse-reason', `e2e تأخير ${label}`); await p.page.getByRole('button', { name: /إرسال العذر للمدير/ }).click();
+      await expect(p.page.locator('#toast-container')).toContainText(/أُرسل|تم/, { timeout: 15000 });
+    }
+    // The manager approves G and rejects H (the real buttons).
+    await show(m.page, 'showPage', 'excuses');
+    for (const [name, button] of [['e2e موظف العذر المقبول', 'قبول'], ['e2e موظف العذر المرفوض', 'رفض']]) {
+      const card = m.page.locator('#excuses-list > *', { hasText: name }).filter({ hasText: 'لم يسجل حضورًا' }).first();
+      await expect(card).toBeVisible({ timeout: 15000 }); await card.getByRole('button', { name: button, exact: true }).click();
+      await expect(m.page.locator('#excuses-list > *', { hasText: name }).first()).toContainText(button === 'قبول' ? 'مقبول' : 'مرفوض', { timeout: 15000 });
+    }
+    // G: the open app notices on return to the foreground -> check-out opens -> recorded. H: stays closed.
+    for (const p of [g, h]) await p.page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await show(g.page, 'showTab', 'home'); await expect(g.page.locator('#btn-checkout')).toBeEnabled({ timeout: 30000 });
+    await g.page.click('#btn-checkout'); await expect(g.page.locator('#stat-out')).not.toHaveText('—', { timeout: 30000 });
+    await show(h.page, 'showTab', 'home'); await h.page.waitForTimeout(3000); await expect(h.page.locator('#btn-checkout')).toBeDisabled();
+    // Payroll this month: G = notice + hours, no deduction for that day; H = absent and deducted.
+    await show(m.page, 'showPage', 'payroll');
+    await m.page.evaluate(() => calculatePayroll()); await expect(m.page.locator('#pr-tbody')).toContainText('e2e موظف العذر المقبول', { timeout: 30000 });
+    const gRow = m.page.locator('#pr-tbody tr', { hasText: 'e2e موظف العذر المقبول' }), hRow = m.page.locator('#pr-tbody tr', { hasText: 'e2e موظف العذر المرفوض' });
+    await expect(gRow).toContainText('⚠️ حضور بعذر: 1');
+    const hCells = await hRow.locator('td').allInnerTexts(); expect(Number(hCells[3]), 'H absent days').toBeGreaterThanOrEqual(1); expect(Number(String(hCells[5]).replace(/[^0-9]/g, '')), 'H deducted').toBeGreaterThan(0);
+    await gRow.click(); await expect(m.page.locator('#daily-details-body')).toContainText(/حضر بعذر — [0-9.]+ ساعة \(من وقت العذر\)/, { timeout: 10000 });
+    await shot(m.page, 'excuse-restored-payroll');
+    await g.g.verify(g.page, 'excuse G'); await h.g.verify(h.page, 'excuse H'); await m.g.verify(m.page, 'excuse manager');
+    await g.g.context.close(); await h.g.context.close(); await m.g.context.close();
   });
 });
 

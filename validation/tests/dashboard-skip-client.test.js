@@ -22,7 +22,8 @@ async function page(){
   for(const id of ['pr-wh','pr-emp','rep-wh','rep-emp'])nodes.get(id).value='all';
   for(const id of ['rep-from','rep-to'])nodes.get(id).value=today;nodes.get('pr-month').value=today.slice(0,7);
   const data={employees:{e1:employee},leaves:{},excuses:{},settings:{},privatePayroll:{e1:{salary:500,deductionPercent:100}}};
-  const records={r1:{empId:'e1',type:'excused',excuseType:'no_both',timestamp:new Date().toISOString(),dateKey:today,warehouseId:'w1',warehouseName:'الفرع'}};
+  // v6.16: the restored "missing check-in" excuse (approved) + a check-out = "انصرف (بعذر)" under the old AND the new rules (date-independent).
+  const records={r1:{empId:'e1',type:'excused',excuseType:'no_checkin',timestamp:new Date().toISOString(),submittedAt:Date.now()-3600e3,dateKey:today,warehouseId:'w1',warehouseName:'الفرع'},r2:{empId:'e1',type:'out',timestamp:new Date().toISOString(),dateKey:today,warehouseId:'w1',warehouseName:'الفرع'}};
   const errors=[];
   const context={document:{getElementById:id=>nodes.get(id)||null,createElement:tag=>new Node(tag)},BasmaReports:reports,
     DB:{ref:location=>({orderByChild(){return this;},startAt(){return this;},startAfter(){return this;},endAt(){return this;},limitToFirst(){return this;},once:async()=>({val:()=>location==='.info/serverTimeOffset'?0:location.startsWith('privatePayroll/')?data.privatePayroll.e1:data[location.split('/').at(-1)]||null,forEach(){},numChildren:()=>0})})},

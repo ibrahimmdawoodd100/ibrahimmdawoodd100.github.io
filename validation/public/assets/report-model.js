@@ -89,19 +89,27 @@
   // Absence cannot be excused; only an approved full-day leave covers it. Late = display only.
   function dayV2({eid,employee,date,events,leave,lateExcuse,settings,warehouses,warehouseId,timeZone,today}){
     if(!employedOn(employee,date,timeZone))return null;
-    const anchor=events.in||events.out,home=branchOn(employee,date,timeZone),branch=anchor?.warehouseId||home;
+    const anchor=events.in||events.out||(events.excused?.excuseType==='no_checkin'?events.excused:null),home=branchOn(employee,date,timeZone),branch=anchor?.warehouseId||home;
     if(warehouseId!=='all'&&branch!==warehouseId)return null;
     const warehouse=warehouses[home]||warehouses[employee.warehouseId],workDay=isWorkDay(settings,warehouse,employee,date);
     const checkIn=events.in?.timestamp||null,checkOut=events.out?.timestamp||null,delayMins=events.in?.delayMins||0;
-    let classification,statusLabel,late=null;
+    let classification,statusLabel,late=null,excusedIn=false,excuseMinutes=null,excuseNote='';
     if(events.in){
       classification='present';statusLabel=checkOut?'انصرف':today&&date<today?'لم يسجل انصرافًا':'حاضر';
       if(delayMins>0){late=lateExcuse?'متأخر (بعذر)':'متأخر';statusLabel=`${statusLabel} — ${late}`;}
+    } else if(events.excused?.excuseType==='no_checkin'){
+      // v6.16 (owner decision, 1 Dec 2026): an APPROVED "missing check-in" excuse = present (excused), never deducted.
+      // Hours: the old rules computed none for these days (no check-in time), so they run from the moment the excuse was
+      // SENT (the employee's arrival) to the check-out, labelled "من وقت العذر".
+      classification='excused';statusLabel=checkOut?'انصرف (بعذر)':'حاضر (بعذر)';excusedIn=true;
+      const sent=Number(events.excused.submittedAt),end=Date.parse(checkOut||'');
+      excuseMinutes=Number.isFinite(sent)&&Number.isFinite(end)?Math.max(0,Math.round((end-sent)/60000)):null;
+      excuseNote=excuseMinutes===null?'حضر بعذر — بلا انصراف (الساعات غير معروفة)':`حضر بعذر — ${(excuseMinutes/60).toFixed(1)} ساعة (من وقت العذر)`;
     } else if(leave){classification=leave.leaveType==='unpaid'?'unpaid_leave':'leave';statusLabel=leave.leaveType==='unpaid'?'إجازة بدون راتب':'إجازة معتمدة';}
     else if(!workDay){classification='holiday';statusLabel='عطلة';}
     else {classification='absent';statusLabel='غائب';}
     return {employeeId:eid,name:employee.name,empId:employee.empId||'',role:employee.role||'',date,warehouseId:branch,warehouseName:anchor?.warehouseName||(home===employee.warehouseId?employee.warehouseName:warehouses[home]?.name)||employee.warehouseName||'',
-      checkIn,checkOut,checkInExcused:false,checkOutExcused:false,attendanceStatus:classification,statusLabel,late,noCheckout:!!events.in&&!checkOut&&!!today&&date<today,
+      checkIn,checkOut,checkInExcused:excusedIn,checkOutExcused:false,attendanceStatus:classification,statusLabel,late,noCheckout:!!events.in&&!checkOut&&!!today&&date<today,excuseMinutes,excuseNote,
       actualWorkMinutes:checkIn&&checkOut?Math.max(0,(Date.parse(checkOut)-Date.parse(checkIn))/60000):null,classification,holiday:!workDay,workDay,
       locationName:events.in?.locationName||events.out?.locationName||'',delayMins,rules:'v2'};
   }
