@@ -115,16 +115,19 @@ exports.managerHome = endpoint(['manager'], async ({ uid, member, info, data }) 
   // write records) + the employees marker (dashVersions, changed by every server call that writes employees) + the
   // date + the hour (so anything else still reloads within the hour). Equal to the phone's -> a tiny answer.
   const asked = typeof data?.dash?.token === 'string' ? data.dash.token : null;
+  // v6.17.0: used/limit for the add-employee button (one small number read; the counter, never the employee list).
+  const seatsRead = read(`employeeIndex/${cid}/count`).then(used => ({ used: Number(used) || 0, max: Number.isInteger(info?.maxEmployees) && info.maxEmployees > 0 ? info.maxEmployees : null })).catch(() => null);
   const lastChange = () => db.ref(`changeLog/${cid}`).orderByKey().limitToLast(1).get().then(snap => { let key = null; snap.forEach(child => { key = child.key; }); return key; });
   const [settings, warehouses, leaves, excuses, badges, changeKey, dashVersion, employees, records] = await Promise.all([
     read(`companies/${cid}/settings`), read(`companies/${cid}/warehouses`), sameDay('leaves', 'date'), sameDay('excuses', 'date'), badgesOf(cid), lastChange(), read(`dashVersions/${cid}`),
     asked ? null : read(`companies/${cid}/employees`), asked ? null : sameDay('records', 'dateKey')
   ]);
   const dashToken = createHash('sha256').update(JSON.stringify(['dash-v1', date, Math.floor(stamp / 3600000), infoPicked, settings || {}, warehouses || {}, leaves, excuses, badges, changeKey, dashVersion ?? null])).digest('base64url').slice(0, 24);
-  if (asked && asked === dashToken) return { unchanged: true, dashToken, serverTime: Date.now(), date, companyId: cid, info: infoPicked, badges, ...(syncing ? { sync: await syncing } : {}), profile: sessionOf(member, info) };
+  const seats = await seatsRead;
+  if (asked && asked === dashToken) return { unchanged: true, seats, dashToken, serverTime: Date.now(), date, companyId: cid, info: infoPicked, badges, ...(syncing ? { sync: await syncing } : {}), profile: sessionOf(member, info) };
   const [staffAll, todayRecords] = asked ? await Promise.all([read(`companies/${cid}/employees`), sameDay('records', 'dateKey')]) : [employees, records];
   const staff = Object.fromEntries(Object.entries(staffAll || {}).map(([eid, e]) => [eid, pick(e, MANAGER_EMPLOYEE_FIELDS)]));
-  return { serverTime: Date.now(), date, companyId: cid, info: infoPicked,
+  return { serverTime: Date.now(), date, companyId: cid, info: infoPicked, seats,
     settings: settings || {}, warehouses: warehouses || {}, employees: staff, records: Object.fromEntries(Object.entries(todayRecords || {}).map(([id, r]) => [id, pick(r, RECORD_FIELDS)])), leaves, excuses, ...(syncing ? { sync: await syncing } : {}), badges, profile: sessionOf(member, info), dashToken };
 });
 // Manager attendance records, reports, payroll and request lists through ONE call per range (no direct database
@@ -670,11 +673,21 @@ exports.companyStatus = endpoint(['seller'], async ({ uid, data }) => {
 exports.updatePlan = endpoint(['seller'], async ({ uid, data }) => {
   const cid = p.key(data.companyId), old = await read(`companies/${cid}/info`);
   if (!old) p.fail('الشركة غير موجودة', 'not-found');
+  // v6.17.0 (owner): the seller may raise or lower the limit at any time. Lowering below the current number removes or
+  // disables nobody: it only blocks new additions (the answer carries a warning). limitOnly = change just the limit
+  // (also for an expired company, whose old expiry date would not pass the plan check).
+  const used = await read(`employeeIndex/${cid}/count`) || 0;
+  if (data.limitOnly === true) {
+    const maxEmployees = Number(data.maxEmployees);
+    if (!Number.isInteger(maxEmployees) || maxEmployees < 1 || maxEmployees > 10000) p.fail('حد الموظفين بين 1 و10000', 'invalid-argument');
+    await db.ref(`companies/${cid}/info/maxEmployees`).set(maxEmployees);
+    await audit(uid, 'company.limit', cid, { maxEmployees, before: old.maxEmployees ?? null });
+    return { ok: true, maxEmployees, used, overLimit: used > maxEmployees };
+  }
   const value = companyInfo({ ...old, ...data });
-  if ((await read(`employeeIndex/${cid}/count`) || 0) > value.maxEmployees) p.fail('الحد الجديد أقل من عدد الموظفين الحالي');
   await db.ref(`companies/${cid}/info`).update({ maxEmployees: value.maxEmployees, expiresAt: value.expiresAt, plan: value.plan });
   await audit(uid, 'company.plan', cid, { maxEmployees: value.maxEmployees, expiresAt: value.expiresAt, plan: value.plan });
-  return { ok: true };
+  return { ok: true, maxEmployees: value.maxEmployees, used, overLimit: used > value.maxEmployees };
 });
 // RTDB transactions run their handler first with the LOCAL cache, which is empty (null) on a cold instance. A handler
 // that returns undefined for null then aborts at once and never sees the server value. serverTransaction() keeps a
@@ -715,6 +728,28 @@ exports.resetManager = endpoint(['seller'], async ({ uid, data }) => {
   await audit(uid, 'manager.reset', cid);
   return account;
 });
+// v6.17.0 (owner, 3 Dec 2026): per-company employee limit. info.maxEmployees is set ONLY by the seller (createCompany,
+// updatePlan; pages cannot write companies/{cid}/info). employeeIndex/{cid}/count = ACTIVE employees (disabled ones free
+// their seat), changed only inside transactions, so no hot path ever scans the employee list. No limit set = unlimited.
+const employeeLimitOf = info => (Number.isInteger(info?.maxEmployees) && info.maxEmployees > 0 ? info.maxEmployees : null);
+const employeeLimitMessage = max => `وصلت إلى الحد الأقصى لعدد الموظفين (${max}). تواصل مع البائع للترقية.`;
+// Re-enabling (a reset or a new account for an employee who holds no seat, e.g. after disableEmployee) takes a seat
+// in the same kind of transaction, so it is checked against the limit like an add.
+async function takeSeat(cid, eid, empId, info, mustFit) {
+  const hash = createHash('sha256').update(String(empId ?? '')).digest('hex'), max = employeeLimitOf(info);
+  let refusal = null;
+  const result = await db.ref(`employeeIndex/${cid}`).transaction(old => {
+    const index = old || { count: 0, ids: {} };
+    refusal = null;
+    if (index.ids?.[hash] === eid) return index; // already seated
+    if (index.ids?.[hash]) { refusal = 'duplicate'; return; }
+    if (max !== null && (index.count || 0) >= max) { refusal = 'limit'; return; }
+    return { count: (index.count || 0) + 1, ids: { ...index.ids, [hash]: eid } };
+  });
+  if (result.committed || !mustFit) return;
+  if (refusal === 'duplicate') p.fail('رقم الموظف مستخدم لموظف آخر', 'already-exists');
+  throw new p.PolicyError('resource-exhausted', employeeLimitMessage(max), { reason: 'employee-limit', max });
+}
 exports.employeeAccount = endpoint(['manager', DASH], async ({ uid, member, info, data }) => {
   const cid = member.companyId, eid = p.key(data.employeeId);
   return withLock(`${cid}_${eid}`, async () => {
@@ -725,6 +760,9 @@ exports.employeeAccount = endpoint(['manager', DASH], async ({ uid, member, info
   if (target) {
     const accountMember = await read(`access/${target}`);
     if (accountMember?.companyId !== cid || accountMember.employeeId !== eid || accountMember.role !== 'employee') p.fail('ربط غير صالح');
+    // v6.17.0: a reset turns the login back on. A disabled login (or a 'rejected' employee) must fit the limit first;
+    // an already-active employee is never blocked (only seated if there is room, keeping the counter right).
+    await takeSeat(cid, eid, old.empId, info, accountMember.enabled === false || old.status === 'rejected');
     const result = await rotateAccount(target, accountMember);
     if (data.resetBio === true) {
       await db.ref(`credentials/${target}`).remove();
@@ -734,6 +772,7 @@ exports.employeeAccount = endpoint(['manager', DASH], async ({ uid, member, info
     await audit(uid, 'employee.reset', `${cid}/${eid}`, { resetBio: data.resetBio === true });
     return result;
   }
+  await takeSeat(cid, eid, old.empId, info, true); // v6.17.0: a new login = an active employee
   const result = await createAccount({ role: 'employee', companyId: cid, employeeId: eid });
   await db.ref(link).set(result.uid);
   await audit(uid, 'employee.account', `${cid}/${eid}`);
@@ -749,12 +788,16 @@ exports.addEmployee = endpoint(['manager', DASH], async ({ uid, member, info, da
   employee.warehouseName = wh.name;
   // Reservation transaction handles concurrent additions and unique business employee IDs.
   const hash = createHash('sha256').update(employee.empId).digest('hex');
+  // v6.17.0: the limit check and the counter change are ONE transaction (two managers adding at once: only one wins).
+  const max = employeeLimitOf(info); let refusal = null;
   const reservation = await db.ref(`employeeIndex/${cid}`).transaction(old => {
     const index = old || { count: 0, ids: {} };
-    if (index.count >= info.maxEmployees || index.ids?.[hash]) return;
-    return { count: index.count + 1, ids: { ...index.ids, [hash]: eid } };
+    refusal = index.ids?.[hash] ? 'duplicate' : max !== null && (index.count || 0) >= max ? 'limit' : null;
+    if (refusal) return;
+    return { count: (index.count || 0) + 1, ids: { ...index.ids, [hash]: eid } };
   });
-  if (!reservation.committed) p.fail('بلغت حد الموظفين أو رقم الموظف مستخدم', 'resource-exhausted');
+  if (!reservation.committed && refusal === 'duplicate') p.fail('رقم الموظف مستخدم من قبل', 'already-exists');
+  if (!reservation.committed) throw new p.PolicyError('resource-exhausted', employeeLimitMessage(max), { reason: 'employee-limit', max });
   let account;
   try {
     account = await createAccount({ role: 'employee', companyId: cid, employeeId: eid });
@@ -777,8 +820,9 @@ exports.disableEmployee = endpoint(['manager', DASH], async ({ uid, member, data
   if (!before) p.fail('الموظف غير موجود', 'not-found');
   await db.ref(`companies/${cid}/employees/${eid}`).update({ status: 'rejected', ...(before.status !== 'rejected' ? { disabledAt: Date.now() } : {}) });
   await bumpVersion(cid); // v6.15: an open employee app notices at its next schedule check (and at once when refused)
-  // Owner decision 10: a disabled employee no longer takes a seat in the plan.
-  if (before.status !== 'rejected') await db.ref(`employeeIndex/${cid}`).transaction(index => {
+  // Owner decision 10: a disabled employee no longer takes a seat in the plan. v6.17.0: freed whenever he holds one
+  // (also after a reset re-seated a 'rejected' employee), so the counter never keeps a seat for a disabled login.
+  await db.ref(`employeeIndex/${cid}`).transaction(index => {
     if (!index?.ids) return index;
     const hash = Object.keys(index.ids).find(h => index.ids[h] === eid);
     if (!hash) return index;

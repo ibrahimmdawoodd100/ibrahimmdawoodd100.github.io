@@ -237,15 +237,30 @@ loadDashboard=async function(force){
   if(home.sync)localData.prefetch(home.sync); // v6.4: the sync came with the opening call
   if(home.unchanged){
     if(!lastManagerHome||!ask.dash){dashToken=null;return loadDashboard(true);} // nothing to keep: load everything
-    lastManagerHome={...lastManagerHome,serverTime:home.serverTime,date:home.date,info:{...(lastManagerHome.info||{}),...(home.info||{})},badges:home.badges,profile:home.profile||lastManagerHome.profile};
+    showEmployeeSeats(home.seats);
+    lastManagerHome={...lastManagerHome,seats:home.seats||lastManagerHome.seats,serverTime:home.serverTime,date:home.date,info:{...(lastManagerHome.info||{}),...(home.info||{})},badges:home.badges,profile:home.profile||lastManagerHome.profile};
     dashToken=home.dashToken||null;window.__basmaLiveHome=true;setDashState('');
     renderDashboard(lastManagerHome);
     return;
   }
+  showEmployeeSeats(home.seats);
   dashToken=home.dashToken||null;
   window.__basmaLiveHome=true;lastManagerHome=home;setDashState('');
   renderDashboard(home);
 };
+// v6.17.0 (owner, 3 Dec 2026): used/limit next to "إضافة موظف" (e.g. 48/50). The SERVER enforces the limit; this is
+// only what the manager sees. seats = {used, max}; max null = no limit set by the seller.
+let employeeSeats=null;
+function showEmployeeSeats(seats,delta=0){
+  if(seats&&Number.isFinite(Number(seats.used)))employeeSeats={used:Number(seats.used),max:Number.isInteger(seats.max)?seats.max:null};
+  if(!employeeSeats)return;
+  if(delta)employeeSeats={...employeeSeats,used:Math.max(0,employeeSeats.used+delta)};
+  const {used,max}=employeeSeats,label=document.getElementById('emp-seats'),full=document.getElementById('emp-seats-full');
+  const reached=max!==null&&used>=max;
+  if(label){label.textContent=max===null?`الموظفون: ${used}`:`الموظفون: ${used}/${max}`;label.style.color=reached?'var(--red)':'var(--text2)';}
+  if(full){full.textContent=reached?`وصلت إلى الحد الأقصى لعدد الموظفين (${max}). تواصل مع البائع للترقية.`:'';full.style.display=reached?'block':'none';}
+}
+window.showEmployeeSeats=showEmployeeSeats;
 // v6.4: draw the dashboard from a home value (fresh from the server, or the last copy saved on this phone).
 let lastManagerHome=null;
 function setDashState(text){let chip=document.getElementById('dash-state');if(!chip){const dash=document.getElementById('page-dash');if(!dash)return;chip=document.createElement('div');chip.id='dash-state';chip.style.cssText='margin:8px 16px 0;font-size:12px;color:var(--text2)';dash.prepend(chip);}chip.textContent=text||'';chip.style.display=text?'block':'none';}

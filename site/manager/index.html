@@ -515,8 +515,9 @@ tr:hover td{background:#1a1f30}
       <div class="section-card">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
           <div class="section-title" style="margin:0">👥 إدارة الموظفين</div>
-          <button class="modal-btn btn-gold" data-basma-click="toggleAddEmpPanel()">+ إضافة موظف</button>
+          <div style="display:flex;align-items:center;gap:8px"><span id="emp-seats" style="font-size:12px;color:var(--text2)"></span><button class="modal-btn btn-gold" data-basma-click="toggleAddEmpPanel()">+ إضافة موظف</button></div>
         </div>
+        <div id="emp-seats-full" style="display:none;font-size:12px;color:var(--red);margin-bottom:10px"></div>
         <div id="add-emp-panel" style="display:none;background:var(--surface);border-radius:12px;padding:16px;margin-bottom:16px;border:1px solid var(--border)">
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
             <div class="form-group"><label class="form-label">الاسم</label><input class="form-input" id="ae-name" placeholder="اسم الموظف"></div>

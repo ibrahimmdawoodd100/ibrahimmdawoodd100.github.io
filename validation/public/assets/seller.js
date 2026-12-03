@@ -85,7 +85,7 @@ async function secureEditPlan(cid) {
   if (!Number.isInteger(maxEmployees) || maxEmployees < 1) { showToast('اكتب حدًا صحيحًا للموظفين', 'error'); return; }
   if (!Number.isFinite(expiresAt)) { showToast('اختر تاريخ صلاحية صحيحًا', 'error'); return; }
   showLoading('جاري حفظ الخطة...');
-  try { await callWithTimeout('updatePlan', { companyId: cid, maxEmployees, expiresAt, plan: answer.plan || 'manual' }); showToast('حُفظت الخطة', 'success'); await loadAllCompanies(); hideLoading(); await openPanel(cid); }
+  try { const saved = await callWithTimeout('updatePlan', { companyId: cid, maxEmployees, expiresAt, plan: answer.plan || 'manual' }); showToast(saved?.overLimit ? limitWarning(saved.used, saved.maxEmployees) : 'حُفظت الخطة', saved?.overLimit ? 'info' : 'success'); await loadAllCompanies(); hideLoading(); await openPanel(cid); }
   catch (error) { diagNote('updatePlan', error); showToast(friendlyError(error), 'error'); }
   finally { hideLoading(); }
 }
@@ -93,6 +93,7 @@ const secureSellerPanel=openPanel;
 openPanel=async function(cid){
   await secureSellerPanel(cid);
   fillManagerUsername(cid);
+  fillEmployeeLimit(cid);
   const button=document.createElement('button');button.className='action-btn-full';button.textContent='تجديد الاشتراك';
   button.addEventListener('click',async()=>{
     const answer=await sellerForm('تجديد الاشتراك',[{id:'days',label:'عدد أيام التجديد (1 إلى 3660)',value:'30',numeric:true}]);if(!answer)return;
@@ -213,7 +214,7 @@ function renderDashMini(companies) {
     const logo = document.createElement('span'); logo.style.fontSize = '24px'; logo.textContent = c.info?.logo || '🏢';
     const text = document.createElement('div');
     const name = document.createElement('div'); name.style.cssText = 'font-size:14px;font-weight:700'; name.textContent = sellerCompanyName(c);
-    const plan = document.createElement('div'); plan.style.cssText = 'font-size:11px;color:var(--text2)'; plan.textContent = `${c.info?.plan || 'manual'} | حد ${c.info?.maxEmployees ?? '-'} موظف`;
+    const plan = document.createElement('div'); plan.style.cssText = 'font-size:11px;color:var(--text2)'; plan.textContent = `${c.info?.plan || 'manual'} | ${Number.isInteger(c.info?.maxEmployees) ? `حد ${c.info.maxEmployees} موظف` : 'حد الموظفين: غير محدد'}`;
     text.append(name, plan); left.append(logo, text);
     const right = document.createElement('div'); right.style.cssText = 'display:flex;gap:8px;align-items:center';
     const count = document.createElement('span'); count.style.cssText = 'font-size:12px;color:var(--gold)'; count.textContent = `${Number(c.empCount) || 0} موظف`;
@@ -253,6 +254,44 @@ shareWhatsapp = function() {
   const msg = `🎉 مرحباً!\n\nتم تفعيل نظام الحضور الذكي لشركة *${name}*\n\n📲 حمّل تطبيق "المدير" من متجر التطبيقات.\n🔐 سأرسل لك اسم المستخدم والرقم السري بشكل منفصل وآمن.`;
   window.open('https://wa.me/?text=' + encodeURIComponent(msg), '_blank');
 };
+
+// v6.17.0 (owner, 3 Dec 2026): employee limit per company. The SERVER enforces it (add and re-enable); the seller sees
+// used/limit, "غير محدد" for old companies without a limit (= unlimited), and one button to raise or lower it.
+function limitWarning(used, max) { return `⚠️ عدد الموظفين الحاليين (${used}) أكبر من الحد الجديد (${max}). لن يُحذف أو يُعطَّل أحد، لكن لن يستطيع المدير إضافة موظفين حتى ينزل العدد تحت الحد أو ترفع الحد.`; }
+function fillEmployeeLimit(cid) {
+  const panel = document.getElementById('panel-content'), company = allCompanies[cid]; if (!panel?.querySelectorAll || !company) return;
+  const used = Number(company.empCount) || 0, max = Number.isInteger(company.info?.maxEmployees) ? company.info.maxEmployees : null;
+  for (const row of panel.querySelectorAll('.info-row')) {
+    const label = row.querySelector?.('.info-label'), value = row.querySelector?.('.info-value');
+    if (!label || !value || label.textContent.trim() !== 'الموظفون') continue;
+    value.textContent = max === null ? `${used} / غير محدد (بدون حد)` : `${used} / ${max}`;
+    const box = document.createElement('div'); box.style.cssText = 'margin:6px 0 10px';
+    if (max !== null && used > max) { const warn = document.createElement('div'); warn.style.cssText = 'font-size:12px;color:var(--orange,#f59e0b);margin-bottom:6px'; warn.textContent = limitWarning(used, max); box.appendChild(warn); }
+    if (max === null) { const note = document.createElement('div'); note.style.cssText = 'font-size:12px;color:var(--text2);margin-bottom:6px'; note.textContent = 'لم تحدد حدًا لهذه الشركة بعد؛ يمكن للمدير إضافة أي عدد حتى تحدده.'; box.appendChild(note); }
+    const button = document.createElement('button'); button.className = 'action-btn-sm btn-gold'; button.textContent = '👥 تغيير حد الموظفين';
+    button.addEventListener('click', () => changeEmployeeLimit(cid, button));
+    box.appendChild(button); row.after(box);
+    return;
+  }
+}
+async function changeEmployeeLimit(cid, button) {
+  const company = allCompanies[cid]; if (!company) return;
+  const answer = await sellerForm('تغيير حد الموظفين', [{ id: 'max', label: `الحد الأقصى للموظفين (1 إلى 10000). المستخدم الآن: ${Number(company.empCount) || 0}`, value: String(company.info?.maxEmployees ?? ''), numeric: true }]);
+  if (!answer) return;
+  const maxEmployees = Number(answer.max);
+  if (!Number.isInteger(maxEmployees) || maxEmployees < 1 || maxEmployees > 10000) { showToast('اكتب عددًا صحيحًا بين 1 و10000', 'error'); return; }
+  if (button) button.disabled = true;
+  showLoading('جاري حفظ الحد...');
+  try {
+    const saved = await callWithTimeout('updatePlan', { companyId: cid, maxEmployees, limitOnly: true });
+    if (company.info) company.info.maxEmployees = saved.maxEmployees;
+    company.empCount = saved.used;
+    hideLoading();
+    showToast(saved.overLimit ? limitWarning(saved.used, saved.maxEmployees) : `حُفظ الحد: ${saved.used} / ${saved.maxEmployees}`, saved.overLimit ? 'info' : 'success');
+    await openPanel(cid);
+  } catch (error) { diagNote('updatePlan', error); showToast(friendlyError(error), 'error'); }
+  finally { hideLoading(); if (button) button.disabled = false; }
+}
 
 // Seller panel row «اسم المستخدم»: the manager USERNAME from listCompanies (not secret). Never a password.
 function fillManagerUsername(cid) {
