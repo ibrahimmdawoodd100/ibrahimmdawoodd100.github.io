@@ -8,7 +8,7 @@ function basmaPref(name) {
 function basmaPrefSet(name, value) { try { localStorage.setItem(`basma.${name}`, value); localStorage.removeItem(name); } catch {} }
 function basmaPrefDel(name) { try { localStorage.removeItem(`basma.${name}`); localStorage.removeItem(name); } catch {} }
 // v6.9 (owner, 27 Nov 2026): the release name shown in the profile/account menu (with the service worker's version code).
-const BASMA_APP_VERSION = '6.17.0';
+const BASMA_APP_VERSION = '6.17.1';
 window.Basma = (() => {
   let app, profile, ready, selectedRole, persistenceMode, inflight = 0, checkinBusy = 0, lastCheckinAt = 0;
   function init(role) {
@@ -410,7 +410,8 @@ window.Basma = (() => {
       const value = target[prop];
       if (typeof value !== 'function') return value;
       if (prop === 'child') return (...args) => wrapRef(value.apply(target, args));
-      if (WRITE_CALLS.has(prop)) return (...args) => { const result = value.apply(target, args); return prop === 'push' && args.length === 0 ? result : limited(result); };
+      // v6.17.1: a manager page's own direct write (e.g. approving a pending employee) -> its next refresh loads everything.
+      if (WRITE_CALLS.has(prop)) return (...args) => { const result = value.apply(target, args); if (selectedRole === 'manager' && args.length) Promise.resolve(result).then(() => window.dispatchEvent?.(new CustomEvent('basma-manager-mutated')), () => {}); return prop === 'push' && args.length === 0 ? result : limited(result); };
       return value.bind(target);
     } });
     return new Proxy(database, { get(target, prop) {

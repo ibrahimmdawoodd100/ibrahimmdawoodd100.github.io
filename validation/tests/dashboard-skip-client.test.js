@@ -62,3 +62,25 @@ test('"unchanged" without a copy on this page (should not happen): loads everyth
   await p.context.loadDashboard();
   assert.equal(p.sent.length,2,'asked again for everything');assert.equal(p.nodes.get('ds-present').textContent,1);
 });
+// v6.17.1 (owner, 4 Dec 2026): a refresh asks for only the changes and merges them into the copy on this phone.
+test('delta: the refresh sends its cursor; only the changes come and are merged (staff list kept)',async()=>{
+  const p=await page();p.setAnswer(()=>({...p.full('T1'),since:1000,dashHour:7,dashVersion:'v1'}));
+  await p.context.loadDashboard();
+  const base=p.full('T2');
+  p.setAnswer(()=>({delta:true,date:base.date,serverTime:Date.now(),info:base.info,settings:base.settings,warehouses:base.warehouses,leaves:{},excuses:{},badges:base.badges,records:{r9:{empId:'e1',type:'in',timestamp:new Date().toISOString(),dateKey:base.date,warehouseId:'w1',warehouseName:'الفرع'}},dashToken:'T2',since:2000,dashHour:7,dashVersion:'v1'}));
+  await p.context.loadDashboard();
+  assert.deepEqual({...p.sent[1].dash},{token:'T1',since:1000,date:base.date,hour:7,dashVersion:'v1'},'cursor sent');
+  assert.equal(p.nodes.get('ds-total').textContent,1,'staff list kept (not in the delta)');
+  assert.equal(p.nodes.get('dash-tbody').children.length,1,'the employee row is still drawn');
+  p.setAnswer(()=>({unchanged:true,dashToken:'T2',serverTime:Date.now(),date:base.date,info:base.info,badges:base.badges,since:3000,dashHour:7,dashVersion:'v1'}));
+  await p.context.loadDashboard();
+  assert.equal(p.sent[2].dash.since,2000,'next refresh uses the cursor of the merged answer');assert.equal(p.sent[2].dash.token,'T2');
+  assert.deepEqual(p.errors,[]);
+});
+test('delta for another date (should not happen): loads everything at once',async()=>{
+  const p=await page();p.setAnswer(()=>({...p.full('T1'),since:1000,dashHour:7,dashVersion:null}));
+  await p.context.loadDashboard();let n=0;
+  p.setAnswer(()=>(++n===1?{delta:true,date:'1999-01-01',records:{},dashToken:'T5',badges:p.full().badges}:p.full('T6')));
+  await p.context.loadDashboard();
+  assert.equal(p.sent.length,3);assert.equal(p.sent[2].dash,undefined,'full reload');assert.equal(p.nodes.get('ds-present').textContent,1);
+});

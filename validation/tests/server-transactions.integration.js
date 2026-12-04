@@ -911,3 +911,43 @@ test('seller notifications: a new company and an upcoming expiry each create exa
   assert.equal(list[0][1].type, 'expiry'); assert.match(list[0][1].message, /قريبة/);
   void created;
 });
+// v6.17.1 (owner, 4 Dec 2026, cost): renewal markers live in renewalMarkers/{cid}, not in companies/{cid}/info (read by every call).
+const renewMarkers = async file => {
+  const cid = `cRenew${++serial}`; await seedCompany(cid);
+  const before = await get(`companies/${cid}/info/expiresAt`), call = data => loadServer(file).invoke('renewSubscription', 'seller', { companyId: cid, ...data });
+  const first = await call({ days: 10, requestId: 'r1' });
+  assert.equal(first.expiresAt, before + 10 * 86400000);
+  assert.equal(await get(`companies/${cid}/info/renewalMarkers`), null, 'nothing grows inside info');
+  assert.deepEqual(await get(`renewalMarkers/${cid}/r1`), { days: 10, actor: 'seller', expiresAt: first.expiresAt });
+  assert.equal((await call({ days: 10, requestId: 'r1' })).expiresAt, first.expiresAt, 'same request again: no second extension');
+  await assert.rejects(call({ days: 11, requestId: 'r1' }), /معرّف العملية مستخدم/);
+  assert.equal(await get(`companies/${cid}/info/expiresAt`), first.expiresAt);
+};
+test('renewal markers outside info (current code)', () => renewMarkers(CURRENT));
+if (HAVE_ORIGINAL) test('renewal markers outside info (ORIGINAL, must FAIL)', async () => { await assert.rejects(renewMarkers(ORIGINAL)); });
+test('renewal markers: old markers inside info are honoured, then moved (renewal and daily job); concurrent renewals both count once', async () => {
+  const cid = `cRenewOld${++serial}`; await seedCompany(cid);
+  const base = await get(`companies/${cid}/info/expiresAt`);
+  await seed.ref(`companies/${cid}/info/renewalMarkers`).set({ old1: { days: 5, actor: 'seller', expiresAt: base } });
+  const again = await loadServer(CURRENT).invoke('renewSubscription', 'seller', { companyId: cid, days: 5, requestId: 'old1' });
+  assert.equal(again.expiresAt, base, 'an old marker still prevents a double renewal');
+  assert.equal(await get(`companies/${cid}/info/renewalMarkers`), null, 'moved out of info');
+  assert.equal((await get(`renewalMarkers/${cid}/old1`)).days, 5);
+  // Daily job: a company whose directory copy still carries markers gets them moved.
+  const cid2 = `cRenewJob${++serial}`; await seedCompany(cid2);
+  const info2 = await get(`companies/${cid2}/info`), markers = { m1: { days: 1, actor: 'seller', expiresAt: 1 } };
+  await seed.ref(`companies/${cid2}/info/renewalMarkers`).set(markers);
+  await seed.ref(`companyDirectory/${cid2}`).set({ ...info2, renewalMarkers: markers });
+  await loadServer(CURRENT).exports.cleanupSecurityState();
+  assert.equal(await get(`companies/${cid2}/info/renewalMarkers`), null); assert.deepEqual(await get(`renewalMarkers/${cid2}/m1`), markers.m1);
+  // Two different renewals at the same time (two cold servers): both apply, one after the other (lock), none lost.
+  const start = await get(`companies/${cid}/info/expiresAt`);
+  const results = await Promise.allSettled([1, 2].map(n => loadServer(CURRENT).invoke('renewSubscription', 'seller', { companyId: cid, days: n, requestId: `par${n}` })));
+  const ok = results.filter(r => r.status === 'fulfilled').length;
+  for (const r of results) if (r.status === 'rejected') assert.equal(r.reason.code, 'aborted', 'the other one is told to retry');
+  const retried = results.map((r, i) => r.status === 'rejected' ? i + 1 : null).filter(Boolean);
+  for (const n of retried) await loadServer(CURRENT).invoke('renewSubscription', 'seller', { companyId: cid, days: n, requestId: `par${n}` });
+  assert.ok(ok >= 1);
+  const expected = Math.max(Date.now() - 60000, start) + 3 * 86400000;
+  assert.ok(Math.abs((await get(`companies/${cid}/info/expiresAt`)) - expected) < 120000, 'both renewals applied exactly once (1 + 2 days)');
+});

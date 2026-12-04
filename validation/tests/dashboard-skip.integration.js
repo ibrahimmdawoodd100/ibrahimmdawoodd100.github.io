@@ -93,3 +93,63 @@ for (const [name, run] of Object.entries(scenarios)) {
   if (BEFORE && name.startsWith('nothing changed')) test(`dashboard skip (BEFORE the change, must FAIL): ${name}`, async () => { await assert.rejects(run(BEFORE), 'the previous server code never answers unchanged'); });
 }
 test.before(async () => { await rest('PUT', '.settings/rules', JSON.parse(fs.readFileSync(path.join(__dirname, '../database.rules.json'), 'utf8'))); });
+// ---- v6.17.1 (owner, 4 Dec 2026): refresh sends ONLY what changed (delta), merged by the phone into its copy ----
+const askOf = h => ({ dash: { token: h.dashToken, since: h.since, date: h.date, hour: h.dashHour, dashVersion: h.dashVersion ?? null } });
+const merge = (old, d) => { const { delta, records, employees, ...rest } = d; return { ...old, ...rest, records: { ...old.records, ...(records || {}) }, employees: employees || old.employees }; };
+for (const [label, write] of Object.entries(WRITES)) test(`dashboard delta (current code): never stale after: ${label}`, async () => {
+  const cid = `dd${serial++}`; await company(cid); const s = server(CURRENT), uid = `mgr_${cid}`;
+  let first = await s.call('managerHome', uid), check = await write(s, cid);
+  if (check && typeof check === 'object') { first = { ...first, dashToken: check.token }; check = check.check; }
+  if (!check) { await assert.rejects(s.call('managerHome', uid, askOf(first))); return; }
+  const answer = await s.call('managerHome', uid, askOf(first));
+  assert.notEqual(answer.unchanged, true, 'the old token must not match after this write');
+  const home = answer.delta ? merge(first, answer) : answer;
+  assert.ok(check(home), 'the new data is in the merged copy');
+});
+const deltaSmall = async file => {
+  const cid = `ddsmall${serial++}`; await company(cid); const s = server(file), uid = `mgr_${cid}`;
+  const first = await s.call('managerHome', uid);
+  await rest('PUT', `proofs/emp1_${cid}/in1`, { intent: 'in', version: 1, expiresAt: Date.now() + 3600e3 });
+  const r = await s.call('recordAttendance', `emp1_${cid}`, { type: 'in', proof: 'in1', location: { lat: 33.3, lng: 44.4, accuracy: 20 } });
+  await s.exports.projectAttendance({ params: { cid, eid: 'e1', date: r.date } });
+  const d = await s.call('managerHome', uid, askOf(first));
+  assert.equal(d.delta, true); assert.equal(d.employees, undefined, 'staff unchanged -> not sent');
+  assert.deepEqual(Object.values(d.records).map(x => `${x.empId}/${x.type}`), ['e1/in'], 'only the new record');
+  const full = await s.call('managerHome', uid);
+  assert.ok(JSON.stringify(d).length < JSON.stringify(full).length, 'smaller than the full answer');
+  const again = await s.call('managerHome', uid, askOf(merge(first, d)));
+  assert.equal(again.unchanged, true, 'after merging, the next refresh is unchanged');
+};
+test('dashboard delta (current code): a check-in sends only that record, no staff list; much smaller than everything', () => deltaSmall(CURRENT));
+if (BEFORE) test('dashboard delta (BEFORE the change, must FAIL): a check-in sends only that record', async () => { await assert.rejects(deltaSmall(BEFORE)); });
+test('dashboard delta (current code): a staff change made through the server sends the staff list again', async () => {
+  const cid = `ddstaff${serial++}`; await company(cid); const s = server(CURRENT), uid = `mgr_${cid}`;
+  const first = await s.call('managerHome', uid);
+  await s.call('transferEmployee', uid, { employeeId: 'e2', warehouseId: 'w2' });
+  const d = await s.call('managerHome', uid, askOf(first));
+  assert.equal(d.delta, true); assert.equal(d.employees.e2.warehouseId, 'w2');
+});
+test('dashboard delta (current code): a new hour, another date, a missing cursor or too many changes -> everything', async () => {
+  const cid = `ddfull${serial++}`; await company(cid); const now = Date.parse(`${TODAY}T10:10:00Z`), uid = `mgr_${cid}`;
+  const first = await server(CURRENT, { now }).call('managerHome', uid);
+  await rest('PATCH', `companies/${cid}/notifications/admin/n1`, { read: true }); // any change -> the token differs
+  const nextHour = await server(CURRENT, { now: now + 60 * 60000 }).call('managerHome', uid, askOf(first));
+  assert.equal(nextHour.delta, undefined); assert.ok(nextHour.employees?.e1, 'new hour: everything');
+  const otherDate = await server(CURRENT, { now }).call('managerHome', uid, { dash: { ...askOf(first).dash, date: TOMORROW } });
+  assert.equal(otherDate.delta, undefined); assert.ok(otherDate.employees?.e1);
+  const noCursor = await server(CURRENT, { now }).call('managerHome', uid, { dash: { token: first.dashToken } });
+  assert.equal(noCursor.delta, undefined); assert.ok(noCursor.employees?.e1, 'old phones (token only) keep the full answer');
+  const many = {}; for (let i = 0; i < 501; i++) many[`changeLog/${cid}/${pushKey(now - 1000 + i, i)}`] = { col: 'records', id: `x${i}`, at: now };
+  await rest('PATCH', '', many);
+  const tooMany = await server(CURRENT, { now: now + 2000 }).call('managerHome', uid, askOf(first));
+  assert.equal(tooMany.delta, undefined); assert.ok(tooMany.employees?.e1, 'more than 500 changes: everything');
+});
+function pushKey(ms, i) { const C = '-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz'; let out = ''; for (let k = 0; k < 8; k++) { out = C.charAt(ms % 64) + out; ms = Math.floor(ms / 64); } return out + String(i).padStart(12, '0'); }
+// v6.17.1 (owner, 4 Dec 2026): the page warms the check-in functions ONLY when employeeHome ran on a just-started instance.
+const coldFlag = async file => {
+  const cid = `dcold${serial++}`; await company(cid); const s = server(file);
+  assert.equal((await s.call('employeeHome', `emp1_${cid}`)).serverCold, true, 'first call of a new instance: cold');
+  assert.equal((await s.call('employeeHome', `emp1_${cid}`)).serverCold, false, 'same instance again: warm -> no warm-up calls');
+};
+test('warm-up only when cold (current code): employeeHome says whether its instance was cold', () => coldFlag(CURRENT));
+if (BEFORE) test('warm-up only when cold (BEFORE the change, must FAIL)', async () => { await assert.rejects(coldFlag(BEFORE)); });

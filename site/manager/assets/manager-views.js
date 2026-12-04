@@ -1,7 +1,7 @@
 'use strict';
 // Final adapters for the three HTML files explicitly supplied on 15 October.
 // Base data (staff, settings, branches) comes from the managerHome server call, never from direct database reads.
-const managerData=BasmaManagerData.create(()=>({db:DB,cid:COMPANY_ID,session:Basma.profile||DB}),{loadBase:()=>Basma.timeout(Basma.call('managerHome'),Number(window.BASMA_MANAGER_TIMEOUT_MS)||25000,'managerHome')});
+const managerData=BasmaManagerData.create(()=>({db:DB,cid:COMPANY_ID,session:Basma.profile||DB}),{loadBase:()=>managerHomeForBase()});
 // v5.16 cost: CLOSED months cached on this phone (IndexedDB, read-only). Before using a cached month, one tiny call asks
 // for the month's version (changed by any record/leave/excuse/approval in that month); only a changed month is
 // downloaded again. Firebase stays the source of truth; logout deletes this cache. No IndexedDB = no cache.
@@ -229,7 +229,7 @@ let dashToken=null;
 window.addEventListener?.('basma-manager-mutated',()=>{dashToken=null;});
 loadDashboard=async function(force){
   const ticket=++dashboardTicket,token=managerData.capture(false),t0=Basma.clock();dashRefreshAt=Date.now();
-  const ask=force!==true&&dashToken&&lastManagerHome&&window.__basmaLiveHome?{dash:{token:dashToken}}:{};
+  const ask=force!==true&&dashToken&&lastManagerHome&&window.__basmaLiveHome?dashAsk():{};
   let home;
   try{home=Basma.takeHome?.('managerHome')||await Basma.timeout(Basma.call('managerHome',ask),managerHomeTimeoutMs(),'managerHome');token.check();Basma.trace('الدالة managerHome',t0,true);}
   catch(error){if(error?.code==='stale-manager-scope'||ticket!==dashboardTicket)return;Basma.trace('الدالة managerHome',t0,false,error?.code||'error');dashboardError(error);return;}
@@ -238,11 +238,12 @@ loadDashboard=async function(force){
   if(home.unchanged){
     if(!lastManagerHome||!ask.dash){dashToken=null;return loadDashboard(true);} // nothing to keep: load everything
     showEmployeeSeats(home.seats);
-    lastManagerHome={...lastManagerHome,seats:home.seats||lastManagerHome.seats,serverTime:home.serverTime,date:home.date,info:{...(lastManagerHome.info||{}),...(home.info||{})},badges:home.badges,profile:home.profile||lastManagerHome.profile};
+    lastManagerHome={...lastManagerHome,seats:home.seats||lastManagerHome.seats,since:home.since,dashHour:home.dashHour,dashVersion:home.dashVersion,serverTime:home.serverTime,date:home.date,info:{...(lastManagerHome.info||{}),...(home.info||{})},badges:home.badges,profile:home.profile||lastManagerHome.profile};
     dashToken=home.dashToken||null;window.__basmaLiveHome=true;setDashState('');
     renderDashboard(lastManagerHome);
     return;
   }
+  if(home.delta){home=mergeDelta(home);if(!home){dashToken=null;return loadDashboard(true);}} // v6.17.1: only the changes came
   showEmployeeSeats(home.seats);
   dashToken=home.dashToken||null;
   window.__basmaLiveHome=true;lastManagerHome=home;setDashState('');
@@ -261,6 +262,24 @@ function showEmployeeSeats(seats,delta=0){
   if(full){full.textContent=reached?`وصلت إلى الحد الأقصى لعدد الموظفين (${max}). تواصل مع البائع للترقية.`:'';full.style.display=reached?'block':'none';}
 }
 window.showEmployeeSeats=showEmployeeSeats;
+// v6.17.1 (owner, 4 Dec 2026): a refresh asks for ONLY what changed since this copy (server: today's changed records,
+// and the staff list only if it changed). The answer is merged into the copy; a new hour/date gets everything again.
+function dashAsk(){const h=lastManagerHome||{};return {dash:{token:dashToken,since:h.since,date:h.date,hour:h.dashHour,dashVersion:h.dashVersion??null}};}
+function mergeDelta(home){
+  if(!lastManagerHome||!window.__basmaLiveHome||home.date!==lastManagerHome.date)return null;
+  const {delta,records,employees,...rest}=home;
+  return {...lastManagerHome,...rest,records:{...(lastManagerHome.records||{}),...(records||{})},employees:employees||lastManagerHome.employees||{}};
+}
+// Other pages' base data (staff, settings, branches): the same small refresh when this phone holds a live copy.
+async function managerHomeForBase(){
+  const ask=dashToken&&lastManagerHome&&window.__basmaLiveHome?dashAsk():{};
+  const home=await Basma.timeout(Basma.call('managerHome',ask),Number(window.BASMA_MANAGER_TIMEOUT_MS)||25000,'managerHome');
+  if(!ask.dash)return home;
+  if(home.unchanged){lastManagerHome={...lastManagerHome,since:home.since,dashHour:home.dashHour,dashVersion:home.dashVersion,badges:home.badges||lastManagerHome.badges,info:{...(lastManagerHome.info||{}),...(home.info||{})}};dashToken=home.dashToken||dashToken;return lastManagerHome;}
+  const merged=home.delta?mergeDelta(home):home;
+  if(!merged){dashToken=null;return Basma.timeout(Basma.call('managerHome',{}),Number(window.BASMA_MANAGER_TIMEOUT_MS)||25000,'managerHome');}
+  lastManagerHome=merged;dashToken=merged.dashToken||null;return merged;
+}
 // v6.4: draw the dashboard from a home value (fresh from the server, or the last copy saved on this phone).
 let lastManagerHome=null;
 function setDashState(text){let chip=document.getElementById('dash-state');if(!chip){const dash=document.getElementById('page-dash');if(!dash)return;chip=document.createElement('div');chip.id='dash-state';chip.style.cssText='margin:8px 16px 0;font-size:12px;color:var(--text2)';dash.prepend(chip);}chip.textContent=text||'';chip.style.display=text?'block':'none';}

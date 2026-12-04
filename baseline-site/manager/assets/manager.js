@@ -60,7 +60,7 @@ addEmployee = async function() {
   showLoading('جاري إضافة الموظف...');
   try {
     const account = await Basma.call('addEmployee', { name: value('ae-name'), empId: value('ae-empid'), role: value('ae-role'), warehouseId: value('ae-wh'), salary: Number(value('ae-salary')), deductionPercent: value('ae-deduction') === '' ? 100 : Number(value('ae-deduction')) });
-    toggleAddEmpPanel(); await loadEmployees();
+    toggleAddEmpPanel(); window.showEmployeeSeats?.(null, 1); await loadEmployees();
     showActLinkModal('تم إضافة الموظف', 'سلّم بيانات الدخول عبر قناة خاصة.', account.username, account.password, value('ae-name'));
   } catch (error) { showToast(window.BasmaErrors?.message(error) ?? error.message, 'error'); } finally { hideLoading(); }
 };
@@ -77,7 +77,7 @@ resetEmployeeBio = async function(eid) {
 confirmDeleteEmp = function(eid) { showConfirm('تعطيل الموظف', 'سيُمنع دخول الموظف مع الاحتفاظ بسجلاته للمراجعة.', () => doDeleteEmp(eid)); };
 doDeleteEmp = async function(eid) {
   // After disabling, also redraw the page the manager is on (the employees list kept the old row: E2E v5.12).
-  try { await Basma.call('disableEmployee', { employeeId: eid }); closeConfirm(); closeEmpModal(); await loadAllData(); if (currentPage !== 'dash') await pageLoaders[currentPage]?.(); showToast('تم تعطيل الحساب', 'success'); }
+  try { const wasActive = typeof ALL_EMPLOYEES === 'object' && ALL_EMPLOYEES?.[eid] && ALL_EMPLOYEES[eid].status !== 'rejected'; await Basma.call('disableEmployee', { employeeId: eid }); if (wasActive) window.showEmployeeSeats?.(null, -1); closeConfirm(); closeEmpModal(); await loadAllData(); if (currentPage !== 'dash') await pageLoaders[currentPage]?.(); showToast('تم تعطيل الحساب', 'success'); }
   catch (error) { showToast(window.BasmaErrors?.message(error) ?? error.message, 'error'); }
 };
 // v5.17 (owner decision 1): no manual editing of attendance; the buttons are removed.

@@ -20,7 +20,8 @@ async function secureEmployeeOpen(profile) {
   // The session already fetched employeeHome while opening (one call); reuse it instead of a second call.
   const home=Basma.takeHome?.('employeeHome')||await Basma.call('employeeHome');
   // Start the check-in functions' instances now, while the employee reads the screen (saves ~2 s per cold start).
-  Basma.warm?.(home.employee?.status==='approved'&&home.employee?.credId?['beginWebAuthn','finishWebAuthn','recordAttendance']:['beginWebAuthn','finishWebAuthn']);
+  // v6.17.1 (owner, 4 Dec 2026, cost): ONLY when the server says it was cold (quiet time); busy hours = no extra calls.
+  if(home.serverCold===true)Basma.warm?.(home.employee?.status==='approved'&&home.employee?.credId?['beginWebAuthn','finishWebAuthn','recordAttendance']:['beginWebAuthn','finishWebAuthn']);
   const employee=home.employee;
   try{localStorage.setItem('basma_emp_view',JSON.stringify({company:home.info?.nameAr||'',logo:home.info?.logo||'',name:employee?.name||'',branch:home.warehouse?.name||employee?.warehouseName||''}));}catch{} // v6.4: shown at once on the next open (removed on logout)
   if(!employee||!['approved','pending_activation'].includes(employee.status))throw new Error('حساب الموظف غير مفعّل');

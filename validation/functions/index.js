@@ -54,7 +54,7 @@ function endpoint(rolesIn, handler) {
         return state.count >= 90 || hourCount >= 600 ? undefined : { ...state, count: state.count + 1, hour, hourCount: hourCount + 1, expiresAt: now + 3700000 };
       });
       if (!rate.committed) p.fail('طلبات كثيرة، حاول لاحقًا', 'resource-exhausted');
-      const t3 = Date.now(), result = await handler({ uid: req.auth.uid, token: req.auth.token, member, info, employee, data: req.data || {} }), t4 = Date.now();
+      const t3 = Date.now(), result = await handler({ uid: req.auth.uid, token: req.auth.token, member, info, employee, data: req.data || {}, cold }), t4 = Date.now();
       if (touches) await touchDash(member?.companyId);
       // Numbers only (no user data). On a cold instance: Node start + file load + first database reads are visible.
       if (cold || Math.random() < 0.1) try { console.log(JSON.stringify({ basmaPerf: 1, fn: (typeof process === 'object' && process.env?.K_SERVICE) || 'local', cold, processAgeMs: PROCESS_AGE_MS, moduleLoadMs: MODULE_READY_MS, sinceLoadMs: t0 - BOOT_AT - (MODULE_READY_MS || 0), accessReadMs: t1 - t0, infoReadMs: t2 - t1, rateAndContextMs: t3 - t2, handlerMs: t4 - t3, totalMs: t4 - t0 })); } catch { /* a timing line never breaks a call */ }
@@ -73,7 +73,7 @@ const sessionOf = (member, info) => ({ role: member.role, companyId: member.comp
 exports.profile = endpoint(allRoles, async ({ member, info }) => ({ role: member.role, companyId: member.companyId || null, employeeId: member.employeeId || null, name: info?.nameAr || 'بصمة', timeZone:info?.timeZone || 'UTC', serverTime:Date.now() }));
 exports.serverClock = endpoint(allRoles, async () => ({ serverTime:Date.now() }));
 // Narrow home projection: never return coworkers, request history or notifications.
-exports.employeeHome = endpoint(['employee'], async ({uid,member,info,employee}) => {
+exports.employeeHome = endpoint(['employee'], async ({uid,member,info,employee,cold}) => {
   const cid=member.companyId,eid=member.employeeId,stamp=Date.now();
   const date=p.dateParts(new Date(stamp),info.timeZone).date;
   const [settings,warehouse,today,fullLeave,credential,scheduleVersion]=await Promise.all([
@@ -87,11 +87,13 @@ exports.employeeHome = endpoint(['employee'], async ({uid,member,info,employee})
     info:pick(info,['nameAr','nameEn','name','logo','timeZone','status']),
     settings:pick(settings,['checkIn','checkOut','weekendDays','holidays','geoZone']),
     warehouse:pick(warehouse,['name','active','schedule','geoZone']),today:today?.dateKey===date?today:{},
-    onLeave:fullLeave === true,device,scheduleVersion:scheduleVersion??0,profile:sessionOf(member,info)};
+    onLeave:fullLeave === true,device,scheduleVersion:scheduleVersion??0,profile:sessionOf(member,info),
+    serverCold:cold === true}; // v6.17.1: this instance just started -> the page warms the check-in functions (else no warm-up calls)
 });
 // Manager dashboard in ONE call (like listCompanies for the seller): the page no longer depends on many direct
 // database reads, which stall forever on networks where the database connection does not establish.
 // Company isolation: everything is read from member.companyId (the server-side access record), never from data.
+const DASH_DELTA_MAX = 500; // v6.17.1: more changes than this since the phone's copy -> send everything
 const MANAGER_EMPLOYEE_FIELDS = ['name', 'empId', 'role', 'warehouseId', 'warehouseName', 'status', 'schedule', 'createdAt', 'workDays', 'disabledAt', 'geoZone', 'branchHistory'];
 // Badge counts as keys only (no content) plus company status: pending leaves/excuses, assigned/started missions,
 // unread activity notifications. Sent inside managerHome (no extra call on open) and by managerList 'badges'.
@@ -115,6 +117,12 @@ exports.managerHome = endpoint(['manager'], async ({ uid, member, info, data }) 
   // write records) + the employees marker (dashVersions, changed by every server call that writes employees) + the
   // date + the hour (so anything else still reloads within the hour). Equal to the phone's -> a tiny answer.
   const asked = typeof data?.dash?.token === 'string' ? data.dash.token : null;
+  // v6.17.1 (owner, 4 Dec 2026): when the fingerprint differs, a phone that already holds today's copy (same date and
+  // hour, cursor 'since' from its last answer) gets ONLY what changed: today's records noted in changeLog since then
+  // (2 min overlap for clock differences between server instances), and the staff list only if the employees marker
+  // moved. Everything else keeps the old guarantees (new hour or date, too many changes, no copy -> everything).
+  const hour = Math.floor(stamp / 3600000), ask = data?.dash || {}, since = Number(ask.since);
+  const deltaOk = asked !== null && Number.isFinite(since) && since <= stamp && since > stamp - 2 * 3600000 && ask.date === date && Number(ask.hour) === hour && Object.prototype.hasOwnProperty.call(ask, 'dashVersion');
   // v6.17.0: used/limit for the add-employee button (one small number read; the counter, never the employee list).
   const seatsRead = read(`employeeIndex/${cid}/count`).then(used => ({ used: Number(used) || 0, max: Number.isInteger(info?.maxEmployees) && info.maxEmployees > 0 ? info.maxEmployees : null })).catch(() => null);
   const lastChange = () => db.ref(`changeLog/${cid}`).orderByKey().limitToLast(1).get().then(snap => { let key = null; snap.forEach(child => { key = child.key; }); return key; });
@@ -123,11 +131,25 @@ exports.managerHome = endpoint(['manager'], async ({ uid, member, info, data }) 
     asked ? null : read(`companies/${cid}/employees`), asked ? null : sameDay('records', 'dateKey')
   ]);
   const dashToken = createHash('sha256').update(JSON.stringify(['dash-v1', date, Math.floor(stamp / 3600000), infoPicked, settings || {}, warehouses || {}, leaves, excuses, badges, changeKey, dashVersion ?? null])).digest('base64url').slice(0, 24);
-  const seats = await seatsRead;
-  if (asked && asked === dashToken) return { unchanged: true, seats, dashToken, serverTime: Date.now(), date, companyId: cid, info: infoPicked, badges, ...(syncing ? { sync: await syncing } : {}), profile: sessionOf(member, info) };
+  const seats = await seatsRead, cursor = { dashVersion: dashVersion ?? null, dashHour: hour, since: stamp };
+  if (asked && asked === dashToken) return { unchanged: true, seats, dashToken, ...cursor, serverTime: Date.now(), date, companyId: cid, info: infoPicked, badges, ...(syncing ? { sync: await syncing } : {}), profile: sessionOf(member, info) };
+  const staffOf = all => Object.fromEntries(Object.entries(all || {}).map(([eid, e]) => [eid, pick(e, MANAGER_EMPLOYEE_FIELDS)]));
+  if (deltaOk) {
+    const log = (await db.ref(`changeLog/${cid}`).orderByKey().startAt(pushPrefix(Math.max(0, since - 120000))).limitToFirst(DASH_DELTA_MAX + 1).get()).val() || {};
+    const entries = Object.values(log);
+    if (entries.length <= DASH_DELTA_MAX) {
+      const ids = [...new Set(entries.filter(e => e?.col === 'records' && typeof e.id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(e.id)).map(e => e.id))];
+      const changed = {};
+      await Promise.all(ids.map(async id => { const r = await read(`companies/${cid}/records/${id}`); if (r?.dateKey === date) changed[id] = pick(r, RECORD_FIELDS); }));
+      const staffMoved = (ask.dashVersion ?? null) !== (dashVersion ?? null);
+      const staffAll = staffMoved ? await read(`companies/${cid}/employees`) : null;
+      return { delta: true, serverTime: Date.now(), date, companyId: cid, info: infoPicked, seats, settings: settings || {}, warehouses: warehouses || {}, ...(staffMoved ? { employees: staffOf(staffAll) } : {}),
+        records: changed, leaves, excuses, ...(syncing ? { sync: await syncing } : {}), badges, profile: sessionOf(member, info), dashToken, ...cursor };
+    }
+  }
   const [staffAll, todayRecords] = asked ? await Promise.all([read(`companies/${cid}/employees`), sameDay('records', 'dateKey')]) : [employees, records];
-  const staff = Object.fromEntries(Object.entries(staffAll || {}).map(([eid, e]) => [eid, pick(e, MANAGER_EMPLOYEE_FIELDS)]));
-  return { serverTime: Date.now(), date, companyId: cid, info: infoPicked, seats,
+  const staff = staffOf(staffAll);
+  return { serverTime: Date.now(), date, companyId: cid, info: infoPicked, seats, ...cursor,
     settings: settings || {}, warehouses: warehouses || {}, employees: staff, records: Object.fromEntries(Object.entries(todayRecords || {}).map(([id, r]) => [id, pick(r, RECORD_FIELDS)])), leaves, excuses, ...(syncing ? { sync: await syncing } : {}), badges, profile: sessionOf(member, info), dashToken };
 });
 // Manager attendance records, reports, payroll and request lists through ONE call per range (no direct database
@@ -858,22 +880,36 @@ exports.transferEmployee = endpoint(['manager', DASH], async ({ uid, member, dat
   await audit(uid, 'employee.transfer', `${cid}/${eid}`, { from: before.warehouseId, to: warehouseId });
   return { ok: true };
 });
+// v6.17.1 (owner, 4 Dec 2026, cost): renewal markers (idempotency of renewSubscription) live in renewalMarkers/{cid}
+// (server-only), NOT in companies/{cid}/info, which every call reads and which is copied to the seller's directory.
+// One lock per company serializes renewals; expiry + marker are written in ONE multi-path update (both or neither).
+// Old markers still inside info are moved on the next renewal or by the daily job (moveRenewalMarkers).
+const RENEW_ID = /^[A-Za-z0-9_-]{1,128}$/;
+async function moveRenewalMarkers(cid) {
+  const old = await read(`companies/${cid}/info/renewalMarkers`);
+  if (!old || typeof old !== 'object') return 0;
+  const updates = { [`companies/${cid}/info/renewalMarkers`]: null };
+  for (const [rid, marker] of Object.entries(old)) if (RENEW_ID.test(rid)) updates[`renewalMarkers/${cid}/${rid}`] = marker;
+  await db.ref().update(updates);
+  return Object.keys(updates).length - 1;
+}
 exports.renewSubscription = endpoint(['seller'], async ({ uid, data }) => {
   const cid = p.key(data.companyId), requestId = p.key(data.requestId);
   if (!Number.isInteger(data.days) || data.days < 1 || data.days > 3660) p.fail('مدة التجديد بين يوم و3660 يومًا', 'invalid-argument');
-  let conflict;
-  const result = await serverTransaction(db.ref(`companies/${cid}/info`), info => {
-    if (!info) { conflict='الشركة غير موجودة'; return; }
-    const previous = info.renewalMarkers?.[requestId];
+  const expiresAt = await withLock(`renew_${cid}`, async () => {
+    const [status, current, marker, legacy] = await Promise.all([read(`companies/${cid}/info/status`), read(`companies/${cid}/info/expiresAt`), read(`renewalMarkers/${cid}/${requestId}`), read(`companies/${cid}/info/renewalMarkers/${requestId}`)]);
+    if (status === null && current === null) p.fail('الشركة غير موجودة');
+    const previous = marker || legacy;
     if (previous) {
-      if (previous.days !== data.days || previous.actor !== uid) { conflict='معرّف العملية مستخدم لتجديد مختلف'; return; }
-      return info;
+      if (previous.days !== data.days || previous.actor !== uid) p.fail('معرّف العملية مستخدم لتجديد مختلف');
+      await moveRenewalMarkers(cid);
+      return previous.expiresAt;
     }
-    const expiresAt = Math.max(Date.now(), Number.isFinite(info.expiresAt) ? info.expiresAt : 0) + data.days * 86400000;
-    return { ...info, expiresAt, renewalMarkers:{ ...info.renewalMarkers, [requestId]:{days:data.days,actor:uid,expiresAt} } };
+    const next = Math.max(Date.now(), Number.isFinite(current) ? current : 0) + data.days * 86400000;
+    await db.ref().update({ [`companies/${cid}/info/expiresAt`]: next, [`renewalMarkers/${cid}/${requestId}`]: { days: data.days, actor: uid, expiresAt: next } });
+    await moveRenewalMarkers(cid);
+    return next;
   });
-  if (!result.committed) p.fail(conflict || 'تعذر التجديد');
-  const expiresAt = result.snapshot.val().renewalMarkers[requestId].expiresAt;
   await audit(uid, 'company.renew', cid, { requestId, days:data.days, expiresAt });
   // A deliberate suspension remains suspended; renewal never implicitly reactivates it.
   return { ok:true, expiresAt };
@@ -1335,6 +1371,8 @@ exports.cleanupSecurityState = onSchedule({ schedule: 'every 24 hours', region, 
     const page = (await query.get()).val() || {}, ids = Object.keys(page);
     for (const cid of ids) {
       cursor = cid; const info = page[cid] || {};
+      // v6.17.1: old renewal markers move out of the company info (under the same lock as renewals).
+      if (info.renewalMarkers && typeof info.renewalMarkers === 'object') try { await withLock(`renew_${cid}`, () => moveRenewalMarkers(cid)); } catch (error) { console.error('markers_move_failed', { code: error.code || 'internal' }); }
       if (info.status === 'suspended' || !Number.isFinite(info.expiresAt) || info.expiresAt <= now || info.expiresAt > soon) continue;
       const day = new Date(info.expiresAt).toISOString().slice(0, 10);
       await db.ref(`seller/notifications/expiry_${cid}_${info.expiresAt}`).transaction(old => old ? undefined : { type: 'expiry', message: `⏰ اشتراك «${info.nameAr || cid}» ينتهي في ${day}`, timestamp: new Date().toISOString(), read: false });
