@@ -653,7 +653,7 @@ test.describe('a phone with the OLD version updates itself; the address box (loc
     expect((await phone.cdp.send('WebAuthn.getCredentials', { authenticatorId: phone.authenticatorId })).credentials.length, 'the fingerprint is on this phone').toBe(1);
     await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker?.controller), { timeout: 20000 }).toBe(true); // the old version is cached and in control
     await page.reload(); await expect(page.locator('#btn-checkin')).toBeVisible({ timeout: 30000 });
-    await expect(page.locator('#app-version')).toContainText('الإصدار 6.17.1', { timeout: 15000 });
+    await expect(page.locator('#app-version')).toContainText('الإصدار 6.17.2b', { timeout: 15000 });
     const before = await page.locator('#app-version').innerText();
     // A NEW release appears on the server (only the service worker's version code changes, as in a real release).
     // The new release stays on the server until the END of this test (like a real release); it is restored only then.

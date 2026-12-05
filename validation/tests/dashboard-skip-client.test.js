@@ -4,7 +4,7 @@
 const test=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs');
 const reports=require('../public/assets/report-model');
 async function page(){
-  const sent=[],winListeners={};let homeAnswer=()=>({});
+  const sent=[],winListeners={},intervals=[];let homeAnswer=()=>({});
   const nodes=new Map();
   class Node{
     constructor(tag='div'){this.tag=tag;this.children=[];this.style={};this.listeners={};this.value='';}
@@ -28,12 +28,12 @@ async function page(){
   const context={document:{getElementById:id=>nodes.get(id)||null,createElement:tag=>new Node(tag)},BasmaReports:reports,
     DB:{ref:location=>({orderByChild(){return this;},startAt(){return this;},startAfter(){return this;},endAt(){return this;},limitToFirst(){return this;},once:async()=>({val:()=>location==='.info/serverTimeOffset'?0:location.startsWith('privatePayroll/')?data.privatePayroll.e1:data[location.split('/').at(-1)]||null,forEach(){},numChildren:()=>0})})},
     Basma:{records:async()=>({val:()=>records}),call:async (name,args)=>name==='managerList'&&args?.kind==='payrollAll'?{items:data.privatePayroll}:name==='managerRecords'?{records,leaves:data.leaves,excuses:data.excuses}:name==='managerHome'?(sent.push(args||{}),homeAnswer(args||{})):{ok:true},clock:()=>Date.now(),trace(){},timeout:promise=>promise},
-    BasmaManagerData:require('../public/assets/manager-data'),window:{addEventListener(type,fn){(winListeners[type]=winListeners[type]||[]).push(fn);},dispatchEvent(){}},setInterval(){},COMPANY_ID:'c1',COMPANY_INFO:{timeZone:'UTC'},ALL_EMPLOYEES:{e1:employee},ALL_WAREHOUSES:{w1:{name:'الفرع',active:true}},dashWHFilter:'all',attStatusFilter:'all',reportData:[],payrollData:{},adminNotifBadgeListener:null,pageLoaders:{},currentPage:'dash',
+    BasmaManagerData:require('../public/assets/manager-data'),window:{addEventListener(type,fn){(winListeners[type]=winListeners[type]||[]).push(fn);},dispatchEvent(){}},setInterval(fn,ms){intervals.push({fn,ms});},COMPANY_ID:'c1',COMPANY_INFO:{timeZone:'UTC'},ALL_EMPLOYEES:{e1:employee},ALL_WAREHOUSES:{w1:{name:'الفرع',active:true}},dashWHFilter:'all',attStatusFilter:'all',reportData:[],payrollData:{},adminNotifBadgeListener:null,pageLoaders:{},currentPage:'dash',
     showToast:message=>errors.push(message),showLoading(){},hideLoading(){},loadAllData:async()=>{},closeEmpModal(){},Date,Intl};
   for(const name of ['loadAttendance','generateReport','calculatePayroll','showEmpModal','saveEmpSalary','loadAdminNotifBadge','loadLocReview','approveLocation','rejectLocation','answerBypass'])context[name]=async()=>{};
   vm.runInNewContext(fs.readFileSync(require.resolve('../public/assets/manager-views.js'),'utf8'),context);
   const full=token=>({date:today,serverTime:Date.now(),info:{timeZone:'UTC'},employees:data.employees,records,leaves:data.leaves,excuses:data.excuses,settings:data.settings,warehouses:{w1:{name:'الفرع',active:true}},badges:{leaves:[],excuses:[],assigned:[],started:[],unread:[],devices:[]},dashToken:token});
-  return {context,nodes,sent,winListeners,errors,full,setAnswer:fn=>{homeAnswer=fn;}};
+  return {context,nodes,sent,winListeners,intervals,errors,full,setAnswer:fn=>{homeAnswer=fn;}};
 }
 test('refresh sends the fingerprint; "unchanged" keeps the shown table and asks for nothing more',async()=>{
   const p=await page();p.setAnswer(()=>p.full('T1'));
@@ -83,4 +83,20 @@ test('delta for another date (should not happen): loads everything at once',asyn
   p.setAnswer(()=>(++n===1?{delta:true,date:'1999-01-01',records:{},dashToken:'T5',badges:p.full().badges}:p.full('T6')));
   await p.context.loadDashboard();
   assert.equal(p.sent.length,3);assert.equal(p.sent[2].dash,undefined,'full reload');assert.equal(p.nodes.get('ds-present').textContent,1);
+});
+// v6.17.2b (owner, 5 Dec 2026): automatic dashboard refresh every 20 minutes (was 10); paused while the page is hidden;
+// opening the page and the manual ↻ button still load at once.
+test('automatic refresh: every 20 minutes, nothing while hidden, one dashboard request when visible',async()=>{
+  const p=await page();p.setAnswer(()=>p.full('T1'));
+  const auto=p.intervals.filter(i=>i.ms>=60000);
+  assert.deepEqual(auto.map(i=>i.ms),[1200000],'exactly one automatic refresh timer, 20 minutes');
+  await p.context.loadDashboard();assert.equal(p.sent.length,1,'opening the page loads at once');
+  p.context.currentPage='dash';p.context.document.visibilityState='hidden';
+  auto[0].fn();await new Promise(r=>setTimeout(r,0));
+  assert.equal(p.sent.length,1,'hidden page: no request');
+  const real=Date;p.context.Date=class extends real{static now(){return real.now()+1200000;}}; // 20 minutes later
+  p.context.document.visibilityState='visible';
+  auto[0].fn();await new Promise(r=>setTimeout(r,0));await new Promise(r=>setTimeout(r,0));
+  assert.equal(p.sent.length,2,'visible page: one refresh request');
+  await p.context.refreshCurrentPage();assert.equal(p.sent.length,3,'the manual ↻ button still loads');assert.equal(p.sent[2].dash,undefined,'↻ = everything');
 });
