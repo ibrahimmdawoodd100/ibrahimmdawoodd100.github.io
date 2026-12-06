@@ -153,3 +153,25 @@ const coldFlag = async file => {
 };
 test('warm-up only when cold (current code): employeeHome says whether its instance was cold', () => coldFlag(CURRENT));
 if (BEFORE) test('warm-up only when cold (BEFORE the change, must FAIL)', async () => { await assert.rejects(coldFlag(BEFORE)); });
+// v6.17.4 (owner, 6 Dec 2026): live updates. Every change the manager sees moves companies/{cid}/settings/liveAt (a time
+// ONLY, no personal data); the manager page listens to that one value. managerHome never sends it as dashboard data.
+const LIVE_EVENTS = ['a check-in (records, through the projection)', 'a leave request (badges)', 'a leave approved (review)', 'an employee activates the fingerprint (finishWebAuthn)', 'an employee disabled'];
+async function liveMarker(file, label) {
+  const cid = `live${++serial}`; await company(cid); const s = server(file);
+  const before = await rest('GET', `companies/${cid}/settings/liveAt`);
+  await new Promise(r => setTimeout(r, 5));
+  if (label === 'an excuse request') { await rest('PATCH', `companies/${cid}/settings`, { checkIn: { from: '00:00', to: '00:01' } }); await rest('PUT', `access/emp2_${cid}`, { role: 'employee', companyId: cid, employeeId: 'e2', enabled: true, version: 1 }); await s.call('submitRequest', `emp2_${cid}`, { kind: 'excuse', type: 'no_checkin', reason: 'تأخرت بسبب الزحام' }); }
+  else await WRITES[label](s, cid);
+  const after = await rest('GET', `companies/${cid}/settings/liveAt`);
+  assert.equal(typeof after, 'number', `${label}: the marker is a plain time (number), nothing else`);
+  assert.ok(after > (before || 0) && after <= Date.now() + 1000, `${label}: the marker moved`);
+  const home = await s.call('managerHome', `mgr_${cid}`, {});
+  assert.equal(Object.prototype.hasOwnProperty.call(home.settings || {}, 'liveAt'), false, 'the marker is not sent as dashboard data');
+}
+for (const label of [...LIVE_EVENTS, 'an excuse request']) test(`live marker (current code): moves after ${label}`, () => liveMarker(CURRENT, label));
+if (BEFORE) test('live marker (BEFORE the change, must FAIL): a check-in moves it', async () => { await assert.rejects(liveMarker(BEFORE, LIVE_EVENTS[0])); });
+test('live marker (current code): nothing changed -> the marker does not move (a dashboard read writes nothing)', async () => {
+  const cid = `live${++serial}`; await company(cid); const s = server(CURRENT);
+  await s.call('managerHome', `mgr_${cid}`, {}); await s.call('employeeHome', `emp1_${cid}`, {});
+  assert.equal(await rest('GET', `companies/${cid}/settings/liveAt`), null);
+});

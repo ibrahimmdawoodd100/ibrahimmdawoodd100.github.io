@@ -152,3 +152,12 @@ test('manager page: every direct write the page still makes is accepted; notific
   const expected=cases.filter(([n])=>n.startsWith('DENIED-BY-DESIGN')).map(([n])=>n);
   require('node:assert/strict').deepEqual(denied.map(d=>d.split(':')[0]),expected,'only the server may write employee notifications or edit records');
 });
+// v6.17.4 (owner, 6 Dec 2026): the live marker sits under settings, so the EXISTING rules already decide who may read it
+// (no rules change): the company's own manager yes; signed-out users and other companies' managers no.
+test('live marker companies/{cid}/settings/liveAt: own manager reads it; anonymous and another company cannot',async()=>{
+  await env.withSecurityRulesDisabled(async context=>set(ref(context.database(),'companies/c1/settings/liveAt'),Date.now()));
+  await assertSucceeds(get(ref(db('manager',2),'companies/c1/settings/liveAt')));
+  await assertFails(get(ref(env.unauthenticatedContext().database(),'companies/c1/settings/liveAt')));
+  await env.withSecurityRulesDisabled(async context=>set(ref(context.database(),'access/other'),{role:'manager',companyId:'c2',enabled:true,version:1}));
+  await assertFails(get(ref(db('other',1),'companies/c1/settings/liveAt')));
+});

@@ -5,7 +5,7 @@
 // network untouched. A new release changes VERSION, so the browser installs a fresh cache and deletes the old one.
 // v5.16: each file has its own content hash; on a new release UNCHANGED files are copied from the previous cache and
 // only changed files are downloaded (a typical release: a few KB per phone instead of the whole app).
-const VERSION = '209875d89fb41f54';
+const VERSION = '6d173fab896a504a';
 const SCOPE = '/employee/';
 const FILES = {
   "/employee/": "754debddae52",
@@ -16,7 +16,7 @@ const FILES = {
   "/manager/assets/attendance-clock.js": "2854a2c58fa9",
   "/manager/assets/checkin-address.js": "9ff140aec323",
   "/manager/assets/config.js": "01501064d14f",
-  "/manager/assets/core.js": "670bf0e8e612",
+  "/manager/assets/core.js": "d31a121fea88",
   "/manager/assets/dialogs.js": "da1a518e7035",
   "/manager/assets/employee-views.js": "d19615770de2",
   "/manager/assets/employee.js": "ab62839e2487",

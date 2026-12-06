@@ -545,7 +545,8 @@ async function refreshVisibleManager(){
 refreshCurrentPage=()=>{dashToken=null;dashRefreshAt=0;return refreshVisibleManager();}; // v6.14: the ↻ button always loads everything
 window.addEventListener?.('focus',refreshVisibleManager);window.addEventListener?.('pageshow',refreshVisibleManager);
 document.addEventListener?.('visibilitychange',()=>{if(document.visibilityState==='visible')refreshVisibleManager();});
-setInterval(()=>{if(document.visibilityState!=='hidden')refreshVisibleManager();},600000); // v5.16: 10 min (was 5); focus/visibility still refresh
+const MANAGER_AUTO_REFRESH_MS=1200000; // v6.17.2b (owner, 5 Dec 2026, cost): 20 min (was 10); ↻, open, focus and visibility still refresh; hidden = paused
+setInterval(()=>{if(document.visibilityState!=='hidden')refreshVisibleManager();},MANAGER_AUTO_REFRESH_MS);
 window.addEventListener?.('basma-session-ended',clearManagerData);
 window.addEventListener?.('basma-manager-mutated',()=>{managerData.invalidate();});
 if(typeof pageLoaders!=='undefined'){pageLoaders.leaves=()=>loadLeaves();pageLoaders.excuses=()=>loadExcuses();}

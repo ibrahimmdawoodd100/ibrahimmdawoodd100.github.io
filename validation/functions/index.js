@@ -30,7 +30,10 @@ let MODULE_READY_MS = null, firstRequest = true; // set after the whole file has
 // (Today's records/leaves/excuses are covered by changeLog; settings, branches, today's leaves/excuses, badges and
 // company info are read in full for the fingerprint, so direct page writes to them are seen too.)
 const DASH = 'touch:dashboard';
-const touchDash = cid => (cid ? db.ref(`dashVersions/${cid}`).set(`${Date.now()}_${randomBytes(4).toString('hex')}`).catch(() => {}) : null);
+// v6.17.4: every dashboard-relevant change also moves companies/{cid}/settings/liveAt (a time only, no personal data);
+// the open manager page listens to that ONE value and asks for the delta refresh (no timer while connected).
+const LIVE_MARK = cid => `companies/${cid}/settings/liveAt`;
+const touchDash = cid => (cid ? db.ref().update({ [`dashVersions/${cid}`]: `${Date.now()}_${randomBytes(4).toString('hex')}`, [LIVE_MARK(cid)]: Date.now() }).catch(() => {}) : null);
 function endpoint(rolesIn, handler) {
   const touches = rolesIn.includes(DASH), roles = rolesIn.filter(role => role !== DASH);
   // v5.16 cost guards: explicit 1 vCPU / 256 MiB / 80 concurrent requests (as live), max 10 instances, no min
@@ -93,6 +96,7 @@ exports.employeeHome = endpoint(['employee'], async ({uid,member,info,employee,c
 // Manager dashboard in ONE call (like listCompanies for the seller): the page no longer depends on many direct
 // database reads, which stall forever on networks where the database connection does not establish.
 // Company isolation: everything is read from member.companyId (the server-side access record), never from data.
+const withoutLiveMark = value => { if (!value || typeof value !== 'object') return value; const { liveAt, ...rest } = value; return rest; }; // v6.17.4: the marker is not dashboard data
 const DASH_DELTA_MAX = 500; // v6.17.1: more changes than this since the phone's copy -> send everything
 const MANAGER_EMPLOYEE_FIELDS = ['name', 'empId', 'role', 'warehouseId', 'warehouseName', 'status', 'schedule', 'createdAt', 'workDays', 'disabledAt', 'geoZone', 'branchHistory'];
 // Badge counts as keys only (no content) plus company status: pending leaves/excuses, assigned/started missions,
@@ -127,7 +131,7 @@ exports.managerHome = endpoint(['manager'], async ({ uid, member, info, data }) 
   const seatsRead = read(`employeeIndex/${cid}/count`).then(used => ({ used: Number(used) || 0, max: Number.isInteger(info?.maxEmployees) && info.maxEmployees > 0 ? info.maxEmployees : null })).catch(() => null);
   const lastChange = () => db.ref(`changeLog/${cid}`).orderByKey().limitToLast(1).get().then(snap => { let key = null; snap.forEach(child => { key = child.key; }); return key; });
   const [settings, warehouses, leaves, excuses, badges, changeKey, dashVersion, employees, records] = await Promise.all([
-    read(`companies/${cid}/settings`), read(`companies/${cid}/warehouses`), sameDay('leaves', 'date'), sameDay('excuses', 'date'), badgesOf(cid), lastChange(), read(`dashVersions/${cid}`),
+    read(`companies/${cid}/settings`).then(withoutLiveMark), read(`companies/${cid}/warehouses`), sameDay('leaves', 'date'), sameDay('excuses', 'date'), badgesOf(cid), lastChange(), read(`dashVersions/${cid}`),
     asked ? null : read(`companies/${cid}/employees`), asked ? null : sameDay('records', 'dateKey')
   ]);
   const dashToken = createHash('sha256').update(JSON.stringify(['dash-v1', date, Math.floor(stamp / 3600000), infoPicked, settings || {}, warehouses || {}, leaves, excuses, badges, changeKey, dashVersion ?? null])).digest('base64url').slice(0, 24);
@@ -993,7 +997,7 @@ function signItems(cid, collection, items, key) {
 const PUSH_CHARS = '-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz';
 const pushPrefix = ms => { let out = ''; for (let i = 0; i < 8; i++) { out = PUSH_CHARS.charAt(ms % 64) + out; ms = Math.floor(ms / 64); } return out; };
 // Keys = server time (8 chars, same alphabet/order as push ids) + 12 random chars, so key order = time order.
-const noteChange = (updates, cid, col, id) => { const now = Date.now(); updates[`changeLog/${cid}/${pushPrefix(now)}${randomBytes(9).toString('base64url').slice(0, 12)}`] = { col, id, at: now }; return updates; };
+const noteChange = (updates, cid, col, id) => { const now = Date.now(); updates[`changeLog/${cid}/${pushPrefix(now)}${randomBytes(9).toString('base64url').slice(0, 12)}`] = { col, id, at: now }; updates[LIVE_MARK(cid)] = now; return updates; };
 const noteChanges = (cid, list) => (list.length ? db.ref().update(list.reduce((u, [col, id]) => noteChange(u, cid, col, id), {})) : null);
 // v6.2 (owner, 25 Nov 2026): no consent screen and no consent gate. Old consent records stay in the database, unused.
 // Per company and month: changes whenever records/leaves/excuses of that month change. The manager page caches CLOSED
@@ -1504,7 +1508,7 @@ async function backupPaged(bucket, prefix, files, collection, path, page) {
   } while (cursor);
 }
 // v6.12: up to 30 min (page-by-page reading takes longer than one big read; billed only for the time used).
-exports.dailyBackup = onSchedule({ schedule: 'every day 02:00', timeZone: 'UTC', region, timeoutSeconds: 1800, memory: '1GiB', maxInstances: 1 }, async () => {
+exports.dailyBackup = onSchedule({ schedule: 'every sunday 02:00', timeZone: 'UTC', region, timeoutSeconds: 1800, memory: '1GiB', maxInstances: 1 }, async () => {
   const name = backupBucket.value();
   if (!name) throw new Error('BACKUP_BUCKET must reference a private bucket.');
   const bucket = getStorage().bucket(name), [metadata] = await bucket.getMetadata();
