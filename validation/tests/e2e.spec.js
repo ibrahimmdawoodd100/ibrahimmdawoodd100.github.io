@@ -8,6 +8,7 @@
 // when data exists, a page over its time budget, a broken map tile or marker image.
 const { test, expect } = require('@playwright/test');
 const fs = require('node:fs'), path = require('node:path');
+const directReads = require('./e2e-direct-reads'); // v6.17.4: the only 2 allowed direct reads (marker + .info/connected)
 const MODE = process.env.E2E_MODE || 'live';
 const BASE = (process.env.E2E_BASE || 'https://ibrahimmdawoodd100.github.io').replace(/\/$/, '');
 const OUT = process.env.E2E_OUT || 'e2e-results';
@@ -40,7 +41,7 @@ const testAppCheckToken = () => `${b64({ alg: 'none', typ: 'JWT' })}.${b64({ app
 // EVERY test phone gets this answer (0.8 s late, like a real service), and every request is counted (g.geoCalls).
 const RECORDED_KARRADA = { address: { road: '901-27', neighbourhood: 'محلة 901', city_district: 'قضاء الرصافة', city: 'بغداد', state: 'محافظة بغداد' } };
 async function guarded(browser, options = {}, { realPoll = false } = {}) {
-  const context = await browser.newContext(options), issues = [], open = new Map(), consoleTail = [], calls = [], geoCalls = [];
+  const context = await browser.newContext(options), issues = [], open = new Map(), consoleTail = [], calls = [], geoCalls = [], frames = [];
   await context.route(/^https:\/\/nominatim\.openstreetmap\.org\//, async route => { geoCalls.push(route.request().url()); await new Promise(r => setTimeout(r, 800)); await route.fulfill({ status: 200, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify(RECORDED_KARRADA) }).catch(() => {}); });
   await context.addInitScript(spinnerMs => {
     window.__e2e = { csp: [], spinners: [] };
@@ -62,6 +63,8 @@ async function guarded(browser, options = {}, { realPoll = false } = {}) {
     await context.route(/firebaseappcheck\.googleapis\.com/, route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ token: testAppCheckToken(), ttl: '3600s' }) }));
   }
   context.on('page', page => {
+    // v6.17.4: every realtime data message the page sends (full path) is checked in verify().
+    page.on('websocket', ws => ws.on('framesent', f => { const d = directReads.parseFrame(f.payload); if (d) frames.push(d); }));
     // Every server (callable) answer: function name + response bytes, for the cost budgets.
     page.on('response', r => { const m = r.url().match(/:5001\/demo-basma\/us-central1\/([A-Za-z]+)/); if (m && r.request().method() === 'POST') r.body().then(b => calls.push({ name: m[1], bytes: b.length })).catch(() => calls.push({ name: m[1], bytes: 0 })); });
     page.on('request', r => open.set(r, Date.now())); page.on('requestfinished', r => open.delete(r)); page.on('requestfailed', r => open.delete(r));
@@ -97,7 +100,8 @@ async function guarded(browser, options = {}, { realPoll = false } = {}) {
       for (const s of state?.spinners || []) issues.push(`spinner visible > ${BUDGET.spinner / 1000} s in #${s}`);
       // Paths the pages still send to the realtime database directly (traced by core.js as "unrouted").
       const unrouted = await page.evaluate(() => { try { return JSON.parse(localStorage.getItem('basma_diag_trace') || '[]').filter(t => t.code === 'unrouted').map(t => t.step); } catch { return []; } }).catch(() => []);
-      for (const u of unrouted) issues.push(`direct database access: ${u}`);
+      const cid = process.env.E2E_COMPANY || FIX?.companyId || 'e2e-co';
+      issues.push(...directReads.traceIssues(unrouted, cid), ...directReads.frameIssues(frames.splice(0), cid));
       for (const u of stuck(15000)) issues.push(`request still open after 15 s: ${u}`);
       if (state) await page.evaluate(() => { window.__e2e.csp = []; window.__e2e.spinners = []; });
       expect.soft(issues, `${label}: page problems`).toEqual([]);
