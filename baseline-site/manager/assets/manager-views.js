@@ -518,11 +518,12 @@ function refreshManagerRequests(collection){managerData.invalidate();return load
 loadBadges=function(){
   for(const [query,handler]of managerSubscriptions)query.off('value',handler);managerSubscriptions=[];
   const token=managerData.capture(false);
-  function watch(query,render){let initial=true;const handler=query.on('value',snapshot=>{try{token.check();render(snapshot);if(!initial){managerData.invalidate();if(currentPage==='leaves')loadLeaves();else if(currentPage==='excuses')loadExcuses();else if(currentPage==='dash')loadDashboard();}initial=false;}catch(error){if(error.code!=='stale-manager-scope')showToast(window.BasmaErrors?.message(error)??error.message,'error');}});managerSubscriptions.push([query,handler]);}
+  function watch(query,render){let initial=true;const handler=query.on('value',snapshot=>{try{token.check();render(snapshot);if(!initial){managerData.invalidate();if(currentPage==='leaves')loadLeaves();else if(currentPage==='excuses')loadExcuses();else if(currentPage==='dash')managerLive.soon();}initial=false;}catch(error){if(error.code!=='stale-manager-scope')showToast(window.BasmaErrors?.message(error)??error.message,'error');}});managerSubscriptions.push([query,handler]);}
   for(const [collection,badgeId]of [['leaves','leaves-badge'],['excuses','excuse-badge']])watch(DB.ref(`companies/${COMPANY_ID}/${collection}`).orderByChild('status').equalTo('pending'),snapshot=>{const badge=document.getElementById(badgeId),count=snapshot.numChildren();badge.textContent=count;badge.style.display=count?'inline':'none';});
   const active={assigned:0,started:0};for(const status of ['assigned','started'])watch(DB.ref(`companies/${COMPANY_ID}/missions`).orderByChild('status').equalTo(status),snapshot=>{active[status]=snapshot.numChildren();const badge=document.getElementById('missions-badge');if(!badge)return;badge.textContent=active.assigned+active.started;badge.style.display=active.assigned+active.started?'inline':'none';});
   // Location review UI is retired; do not download its historical record badge.
   const badge=document.getElementById('loc-badge');if(badge)badge.style.display='none';
+  managerLive.start(); // v6.17.4: live marker listener (idempotent)
 };
 // Only unread notifications feed the badge. The history is fetched on its own page.
 loadAdminNotifBadge=function(){
@@ -536,7 +537,7 @@ async function refreshVisibleManager(){
   if(typeof DB==='undefined'||!DB||document.visibilityState==='hidden')return;managerData.invalidate();
   // focus + pageshow + visibilitychange fire together on return: one dashboard request, and none within 15 s of the last.
   if(currentPage==='dash'){if(dashRefresh)return dashRefresh;if(Date.now()-dashRefreshAt<15000)return;dashRefreshAt=Date.now();dashRefresh=loadDashboard().finally(()=>{dashRefresh=null;});return dashRefresh;}
-  try{const token=managerData.capture(),base=await managerData.base();token.check();ALL_EMPLOYEES=base.employees;ALL_WAREHOUSES=base.warehouses;secureManagerView.filters();
+  managerLive.ran();try{const token=managerData.capture(),base=await managerData.base();token.check();ALL_EMPLOYEES=base.employees;ALL_WAREHOUSES=base.warehouses;secureManagerView.filters();
     if(currentPage==='reports'){if(reportData.length)await generateReport();return;}
     if(currentPage==='payroll'){if(payrollData.rows)await calculatePayroll();return;}
     const run=typeof pageLoaders!=='undefined'?pageLoaders[currentPage]:null;await run?.();
@@ -545,8 +546,50 @@ async function refreshVisibleManager(){
 refreshCurrentPage=()=>{dashToken=null;dashRefreshAt=0;return refreshVisibleManager();}; // v6.14: the ↻ button always loads everything
 window.addEventListener?.('focus',refreshVisibleManager);window.addEventListener?.('pageshow',refreshVisibleManager);
 document.addEventListener?.('visibilitychange',()=>{if(document.visibilityState==='visible')refreshVisibleManager();});
-const MANAGER_AUTO_REFRESH_MS=1200000; // v6.17.2b (owner, 5 Dec 2026, cost): 20 min (was 10); ↻, open, focus and visibility still refresh; hidden = paused
-setInterval(()=>{if(document.visibilityState!=='hidden')refreshVisibleManager();},MANAGER_AUTO_REFRESH_MS);
+// v6.17.4 (owner, 6 Dec 2026): live updates instead of a timer. The server moves companies/{cid}/settings/liveAt (a time
+// only, no personal data) on every change the manager sees. While this page is visible it listens to that ONE value and asks
+// for the existing delta refresh: the first change after a quiet time within LIVE_QUICK_MS, then at most one refresh every
+// LIVE_GAP_MS. A change the last refresh already covered (marker older than its server 'since' minus LIVE_COVER_MS) asks for
+// nothing. The 20-minute timer runs ONLY while the listener is not connected (fallback). Hidden page: listener off; on return
+// the page refreshes as before and the listener catches up. ↻, opening and returning to the page still refresh.
+// The listener starts LIVE_START_DELAY_MS after the page opened (v5.11 rule kept: the opening never waits on the realtime
+// connection; a network where it stalls just keeps the 20-minute fallback).
+const LIVE_START_DELAY_MS=3000,MANAGER_AUTO_REFRESH_MS=1200000,LIVE_GAP_MS=60000,LIVE_QUICK_MS=3000,LIVE_COVER_MS=10000,LIVE_PAGES=['dash','leaves','excuses'];
+function liveDelay(now,lastAt){return Math.max(LIVE_QUICK_MS,LIVE_GAP_MS-(now-(Number(lastAt)||0)));}
+var managerLive=(()=>{
+  const T=globalThis,st={ref:null,handler:null,conn:null,connHandler:null,seen:undefined,timer:null,fallback:null,connected:false,listening:false,pageAt:0,reason:null,armed:false,arming:null};
+  const visible=()=>document.visibilityState!=='hidden';
+  const covered=v=>{const since=Number(lastManagerHome?.since);return v!=null&&Number.isFinite(Number(v))&&Number.isFinite(since)&&Number(v)<=since-LIVE_COVER_MS;};
+  function fallback(){
+    const want=visible()&&!(st.connected&&st.listening);
+    if(want&&!st.fallback)st.fallback=T.setInterval?.(()=>{if(visible())refreshVisibleManager();},MANAGER_AUTO_REFRESH_MS)||true;
+    if(!want&&st.fallback){if(st.fallback!==true)T.clearInterval?.(st.fallback);st.fallback=null;}
+  }
+  function fire(){st.timer=null;if(!visible()||!LIVE_PAGES.includes(currentPage)||covered(st.seen))return;st.pageAt=Date.now();refreshVisibleManager();}
+  function soon(){if(st.timer||!visible())return;const wait=liveDelay(Date.now(),Math.max(Number(dashRefreshAt)||0,st.pageAt));st.timer=T.setTimeout?.(fire,wait)||null;}
+  function onValue(snap){const v=snap.val(),prev=st.seen;st.seen=v;if(v==null||v===prev||covered(v))return;soon();}
+  function onConn(snap){st.connected=snap.val()===true;fallback();}
+  function onCancel(error){st.reason=error?.code||'live-cancelled';st.listening=false;fallback();}
+  function detach(){
+    if(st.timer){T.clearTimeout?.(st.timer);st.timer=null;st.seen=undefined;} // a waiting change is re-checked on return
+    try{st.ref?.off?.('value',st.handler);st.conn?.off?.('value',st.connHandler);}catch(error){st.reason=error?.code||'live-off-failed';}
+    st.ref=st.handler=st.conn=st.connHandler=null;st.listening=st.connected=false;
+  }
+  function start(){
+    if(!st.armed){if(!st.arming)st.arming=T.setTimeout?.(()=>{st.arming=null;st.armed=true;start();},LIVE_START_DELAY_MS)||true;fallback();return;}
+    if(!st.ref&&visible()&&typeof DB!=='undefined'&&DB&&typeof COMPANY_ID!=='undefined'&&COMPANY_ID){
+      try{st.ref=DB.ref(`companies/${COMPANY_ID}/settings/liveAt`);st.handler=st.ref.on('value',onValue,onCancel);st.listening=true;
+        st.conn=DB.ref('.info/connected');st.connHandler=st.conn.on('value',onConn);}
+      catch(error){st.reason=error?.code||'live-unavailable';detach();} // no listener: the 20-minute fallback below stays on
+    }
+    fallback();
+  }
+  function stop(){detach();if(st.arming&&st.arming!==true)T.clearTimeout?.(st.arming);st.arming=null;st.armed=false;if(st.fallback&&st.fallback!==true)T.clearInterval?.(st.fallback);st.fallback=null;}
+  document.addEventListener?.('visibilitychange',()=>{if(visible())start();else{detach();fallback();}});
+  window.addEventListener?.('basma-session-ended',stop);
+  return {start,stop,soon,ran(){st.pageAt=Date.now();},state:()=>({listening:st.listening,connected:st.connected,fallback:!!st.fallback,waiting:!!st.timer,seen:st.seen,reason:st.reason})};
+})();
+managerLive.start();
 window.addEventListener?.('basma-session-ended',clearManagerData);
 window.addEventListener?.('basma-manager-mutated',()=>{managerData.invalidate();});
 if(typeof pageLoaders!=='undefined'){pageLoaders.leaves=()=>loadLeaves();pageLoaders.excuses=()=>loadExcuses();}

@@ -23,6 +23,38 @@ const originList = defineString('WEBAUTHN_ORIGINS');
 const backupBucket = defineString('BACKUP_BUCKET', { default: '' });
 const region = 'us-central1';
 const read = async path => (await db.ref(path).get()).val();
+// v6.17.5 (owner, 8 Dec 2026; security audit finding 2): the server never reads the whole companies/{cid}/settings
+// node (a manager can write extra keys there directly, and it was read on every employee open, check-in and request).
+// Only the fields the server uses are read, each one alone, and each is size-checked. Real values are tiny (a holiday
+// is under 300 bytes, 20 location zones about 1.2 KB). A value written too big is dropped (holidays: only the too-big
+// entries) and logged without its content; the cleaned value is kept 10 minutes per server instance so a too-big value
+// is not downloaded again on every call. Normal values are read fresh every call, exactly as before.
+const SETTINGS_FIELDS = ['checkIn', 'checkOut', 'geoZone', 'holidays', 'startTime', 'weekendDays']; // sorted like a database read
+const SETTINGS_FIELD_BYTES = 8192, HOLIDAY_BYTES = 1024, HOLIDAYS_MAX = 1000, HOLIDAYS_BYTES = 262144, OVERSIZED_KEEP_MS = 600000;
+const oversizedSettings = new Map();
+const jsonBytes = value => Buffer.byteLength(JSON.stringify(value ?? null));
+async function settingsField(cid, field) {
+  const key = `${cid}/${field}`, kept = oversizedSettings.get(key);
+  if (kept && kept.until > Date.now()) return kept.value;
+  const ref = db.ref(`companies/${cid}/settings/${field}`);
+  const value = (await (field === 'holidays' ? ref.orderByKey().limitToLast(HOLIDAYS_MAX) : ref).get()).val();
+  if (value === null || value === undefined) { oversizedSettings.delete(key); return undefined; }
+  const bytes = jsonBytes(value);
+  const fits = field === 'holidays' ? bytes <= HOLIDAYS_BYTES && Object.values(value).every(h => jsonBytes(h) <= HOLIDAY_BYTES) : bytes <= SETTINGS_FIELD_BYTES;
+  if (fits) { oversizedSettings.delete(key); return value; }
+  let cleaned;
+  if (field === 'holidays' && typeof value === 'object') {
+    cleaned = {}; let total = 0;
+    for (const [id, holiday] of Object.entries(value)) { const size = jsonBytes(holiday); if (size <= HOLIDAY_BYTES && total + size <= HOLIDAYS_BYTES) { cleaned[id] = holiday; total += size; } }
+  }
+  console.warn('settings_oversized', { companyId: cid, field, bytes, action: cleaned ? 'truncated' : 'skipped' });
+  oversizedSettings.set(key, { value: cleaned, until: Date.now() + OVERSIZED_KEEP_MS });
+  return cleaned;
+}
+async function readSettings(cid, fields = SETTINGS_FIELDS) {
+  const values = await Promise.all(fields.map(field => settingsField(cid, field)));
+  return Object.fromEntries(fields.map((field, i) => [field, values[i]]).filter(([, value]) => value !== undefined).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+}
 const audit = (actor, action, target, details = {}) => db.ref('audit').push({ actor, action, target, details, at: Date.now() });
 let MODULE_READY_MS = null, firstRequest = true; // set after the whole file has loaded (end of file)
 // v6.14 (owner, 30 Nov 2026): the manager dashboard skips its big reads when nothing changed. Server calls that can
@@ -80,7 +112,7 @@ exports.employeeHome = endpoint(['employee'], async ({uid,member,info,employee,c
   const cid=member.companyId,eid=member.employeeId,stamp=Date.now();
   const date=p.dateParts(new Date(stamp),info.timeZone).date;
   const [settings,warehouse,today,fullLeave,credential,scheduleVersion]=await Promise.all([
-    read(`companies/${cid}/settings`),read(`companies/${cid}/warehouses/${p.key(employee.warehouseId)}`),read(`companies/${cid}/today/${eid}`),
+    readSettings(cid),read(`companies/${cid}/warehouses/${p.key(employee.warehouseId)}`),read(`companies/${cid}/today/${eid}`),
     read(`fullDayLeaveIndex/${cid}/${eid}/${date}`),read(`credentials/${uid}`),read(`scheduleVersions/${cid}`)
   ]);
   const device=credential?{status:await deviceState(cid,eid,credential.id)}:{status:'none'};
@@ -96,7 +128,7 @@ exports.employeeHome = endpoint(['employee'], async ({uid,member,info,employee,c
 // Manager dashboard in ONE call (like listCompanies for the seller): the page no longer depends on many direct
 // database reads, which stall forever on networks where the database connection does not establish.
 // Company isolation: everything is read from member.companyId (the server-side access record), never from data.
-const withoutLiveMark = value => { if (!value || typeof value !== 'object') return value; const { liveAt, ...rest } = value; return rest; }; // v6.17.4: the marker is not dashboard data
+// v6.17.4: the liveAt marker is not dashboard data; since v6.17.5 readSettings() never reads it (not in SETTINGS_FIELDS).
 const DASH_DELTA_MAX = 500; // v6.17.1: more changes than this since the phone's copy -> send everything
 const MANAGER_EMPLOYEE_FIELDS = ['name', 'empId', 'role', 'warehouseId', 'warehouseName', 'status', 'schedule', 'createdAt', 'workDays', 'disabledAt', 'geoZone', 'branchHistory'];
 // Badge counts as keys only (no content) plus company status: pending leaves/excuses, assigned/started missions,
@@ -131,7 +163,7 @@ exports.managerHome = endpoint(['manager'], async ({ uid, member, info, data }) 
   const seatsRead = read(`employeeIndex/${cid}/count`).then(used => ({ used: Number(used) || 0, max: Number.isInteger(info?.maxEmployees) && info.maxEmployees > 0 ? info.maxEmployees : null })).catch(() => null);
   const lastChange = () => db.ref(`changeLog/${cid}`).orderByKey().limitToLast(1).get().then(snap => { let key = null; snap.forEach(child => { key = child.key; }); return key; });
   const [settings, warehouses, leaves, excuses, badges, changeKey, dashVersion, employees, records] = await Promise.all([
-    read(`companies/${cid}/settings`).then(withoutLiveMark), read(`companies/${cid}/warehouses`), sameDay('leaves', 'date'), sameDay('excuses', 'date'), badgesOf(cid), lastChange(), read(`dashVersions/${cid}`),
+    readSettings(cid), read(`companies/${cid}/warehouses`), sameDay('leaves', 'date'), sameDay('excuses', 'date'), badgesOf(cid), lastChange(), read(`dashVersions/${cid}`),
     asked ? null : read(`companies/${cid}/employees`), asked ? null : sameDay('records', 'dateKey')
   ]);
   const dashToken = createHash('sha256').update(JSON.stringify(['dash-v1', date, Math.floor(stamp / 3600000), infoPicked, settings || {}, warehouses || {}, leaves, excuses, badges, changeKey, dashVersion ?? null])).digest('base64url').slice(0, 24);
@@ -342,7 +374,7 @@ async function ensureClosedSnapshots(cid, zone) {
 }
 exports.managerList = endpoint(['manager'], async ({ uid, member, info, data }) => {
   const cid = member.companyId;
-  if (data.kind === 'settings') return { settings: (await read(`companies/${cid}/settings`)) || {} };
+  if (data.kind === 'settings') return { settings: await readSettings(cid) };
   // v5.11: the remaining small manager reads (company status, one employee's payroll, badge counts).
   if (data.kind === 'status') return { value: (await read(`companies/${cid}/info/status`)) ?? null };
   if (data.kind === 'payrollMonth') return payrollMonth(cid, info, data.month, data.part === undefined ? undefined : data.part);
@@ -1086,7 +1118,7 @@ exports.recordAttendance = endpoint(['employee'], async ({ uid, member, info, da
   const type = data.type;
   if (!['in', 'out', 'departure', 'return', 'mission_start', 'mission_end'].includes(type)) p.fail('نوع غير صالح', 'invalid-argument');
   const missionKey = data.missionKey ? p.key(data.missionKey) : null;
-  const settings = await read(`companies/${cid}/settings`), wh = await read(`companies/${cid}/warehouses/${p.key(employee.warehouseId)}`);
+  const settings = await readSettings(cid), wh = await read(`companies/${cid}/warehouses/${p.key(employee.warehouseId)}`);
   if (!wh?.active) p.fail('الفرع غير متاح');
   const now = new Date(), clock = p.dateParts(now, info.timeZone), stamp = now.toISOString();
   const sched = employee.schedule || wh.schedule || settings;
@@ -1206,7 +1238,7 @@ exports.submitRequest = endpoint(['employee'], async ({ uid, member, info, data 
       // Approved -> attended with an excuse, no deduction; rejected -> absent and deducted (report-model.js).
       const clock = p.dateParts(new Date(record.createdAt), info.timeZone);
       if (data.date !== undefined && data.date !== clock.date) p.fail('العذر يُقدَّم في اليوم نفسه فقط', 'failed-precondition');
-      const settings = await read(`companies/${cid}/settings`), wh = await read(`companies/${cid}/warehouses/${p.key(employee.warehouseId)}`);
+      const settings = await readSettings(cid), wh = await read(`companies/${cid}/warehouses/${p.key(employee.warehouseId)}`);
       const sched = employee.schedule || wh?.schedule || settings || {}, win = sched.checkIn, out = sched.checkOut;
       const ended = range => !!range && (p.minutes(range.from) < p.minutes(range.to) ? clock.minutes >= p.minutes(range.to) : (clock.minutes >= p.minutes(range.to) && clock.minutes < p.minutes(range.from)));
       if (!rules.isWorkDay(settings || {}, wh, employee, clock.date)) p.fail('اليوم ليس يوم عمل لك', 'failed-precondition');

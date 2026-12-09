@@ -5,19 +5,20 @@
 // network untouched. A new release changes VERSION, so the browser installs a fresh cache and deletes the old one.
 // v5.16: each file has its own content hash; on a new release UNCHANGED files are copied from the previous cache and
 // only changed files are downloaded (a typical release: a few KB per phone instead of the whole app).
-const VERSION = 'd0d5447f0ca26853';
+const VERSION = '1d86ca75a408b281';
 const SCOPE = '/manager/';
 const FILES = {
-  "/manager/": "57edfe5fa2ea",
+  "/manager/": "bbffe17b1acb",
   "/manager/assets/actions.js": "192bb05e32cc",
   "/manager/assets/checkin-address.js": "9ff140aec323",
   "/manager/assets/config.js": "01501064d14f",
-  "/manager/assets/core.js": "d31a121fea88",
+  "/manager/assets/core.js": "b111ad022c44",
   "/manager/assets/dialogs.js": "da1a518e7035",
   "/manager/assets/local-store.js": "09891321bbbb",
   "/manager/assets/manager-data.js": "7a91ada56dfe",
-  "/manager/assets/manager-views.js": "e803580299e3",
+  "/manager/assets/manager-views.js": "580191d02028",
   "/manager/assets/manager.js": "379bff8f7293",
+  "/manager/assets/notify-sound.js": "d3d64e4b700e",
   "/manager/assets/report-model.js": "1c61eb0ecb97",
   "/manager/assets/safe-dom.js": "a9347101b27d",
   "/manager/icon-manager-192.png": "432358d6f141",

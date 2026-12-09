@@ -210,9 +210,21 @@ loadNotifPage=function(){loadNotifBadge();return secureNotificationPage();};
 // v5.11: notifications page from the employeeList server call (newest 100), 20 s limit, Arabic error + retry,
 // empty text; shown unread items are marked read through the server. Text only (no HTML from data).
 let notifTicket=0;
+// v7.0a (owner, 9 Dec 2026): same unread badge as before, plus a short sound + vibration for a NEW unread notification
+// (notify-sound.js decides: never on first load, never for old/seen ones, at most once per 2 s, mute toggle).
+loadNotifBadge=function(){
+  if(notifListener)DB.ref(`companies/${COMPANY_ID}/notifications/${EMP.id}`).off('value',notifListener);
+  notifListener=DB.ref(`companies/${COMPANY_ID}/notifications/${EMP.id}`).on('value',snap=>{
+    let count=0;snap.forEach(c=>{const v=c.val();if(v&&typeof v==='object'&&!v.read)count++;});
+    const badge=document.getElementById('notif-badge'),navBadge=document.getElementById('nav-notif-badge');
+    if(count>0){badge.style.display='flex';badge.textContent=count;navBadge.style.display='flex';navBadge.textContent=count;}
+    else{badge.style.display='none';navBadge.style.display='none';}
+    try{const sound=window.BasmaNotifySound;if(sound)sound.track(`employee:${COMPANY_ID}/${EMP.id}`,sound.keysOf(snap,true));}catch{/* a sound failure never breaks the badge */}
+  });
+};
 loadNotifPage=async function(){
   const container=document.getElementById('main-tab-notifs');if(!container)return;
-  const ticket=++notifTicket,header=document.createElement('div');header.className='page-header';header.appendChild(Object.assign(document.createElement('h2'),{textContent:'🔔 الإشعارات'}));
+  const ticket=++notifTicket,header=document.createElement('div');header.className='page-header';header.appendChild(Object.assign(document.createElement('h2'),{textContent:'🔔 الإشعارات'}));try{window.BasmaNotifySound?.mountToggle(header);}catch{}
   const list=document.createElement('div');list.className='notif-list';list.id='notif-list';list.style.paddingBottom='90px';container.replaceChildren(header,list);
   list.replaceChildren(Basma.stateBox('loading',{text:'جاري تحميل الإشعارات...'}));
   try{loadNotifBadge();}catch{}
