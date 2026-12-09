@@ -354,6 +354,8 @@ test.describe('full flow on local emulators', () => {
       const mToggle = m.page.locator('#page-admin-notifs .basma-sound-toggle, .basma-sound-toggle').first(); await expect(mToggle).toContainText('صوت الإشعارات: يعمل');
       await mToggle.click(); await expect(mToggle).toContainText('مكتوم'); expect(await m.page.evaluate(() => localStorage.getItem('basma_notify_sound'))).toBe('off');
       await mToggle.click(); await expect(mToggle).toContainText('يعمل'); expect(await m.page.evaluate(() => typeof window.BasmaNotifySound?.track)).toBe('function');
+      // v7.0c: hidden test panel (long press = contextmenu) shows the 4 chime buttons; playing one never breaks the page.
+      await mToggle.dispatchEvent('contextmenu'); await expect(m.page.locator('.basma-sound-test-play')).toHaveCount(4); await m.page.locator('.basma-sound-test-play').first().click(); expect(await m.page.evaluate(() => Object.keys(window.BasmaNotifySound.melodies()).length)).toBe(4);
       // v7.0b: phone-notification button shown next to the sound toggle (clicking would open the browser's permission prompt).
       await expect(m.page.locator('.basma-push-toggle').first()).toBeVisible(); expect(await m.page.evaluate(() => typeof window.BasmaPush?.enable)).toBe('function');
       await approveDevice(m, 'e2e موظف البصمة'); await shot(m.page, 'manager-device-approved'); await m.g.verify(m.page, 'manager device approval'); await m.g.context.close();
@@ -665,7 +667,7 @@ test.describe('a phone with the OLD version updates itself; the address box (loc
     expect((await phone.cdp.send('WebAuthn.getCredentials', { authenticatorId: phone.authenticatorId })).credentials.length, 'the fingerprint is on this phone').toBe(1);
     await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker?.controller), { timeout: 20000 }).toBe(true); // the old version is cached and in control
     await page.reload(); await expect(page.locator('#btn-checkin')).toBeVisible({ timeout: 30000 });
-    await expect(page.locator('#app-version')).toContainText('الإصدار 7.0b', { timeout: 15000 });
+    await expect(page.locator('#app-version')).toContainText('الإصدار 7.0c', { timeout: 15000 });
     const before = await page.locator('#app-version').innerText();
     // A NEW release appears on the server (only the service worker's version code changes, as in a real release).
     // The new release stays on the server until the END of this test (like a real release); it is restored only then.

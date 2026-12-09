@@ -48,11 +48,11 @@ test('first load of the list: no sound, no vibration (even with unread notificat
   assert.equal(p.notes.length, blip, 'no sound'); assert.equal(p.vibrations.length, 0);
 });
 
-test('a NEW notification after load: one short sound (two soft notes) and one short vibration', () => {
+test('a NEW notification after load: one short chime (three soft notes, v7.0c) and one short vibration', () => {
   const p = load(); p.tap(); const before = p.notes.length; // the tap plays a silent unlock blip
   p.api.track('manager:c1', ['old']); p.tick(6000);
   assert.equal(p.api.track('manager:c1', ['old', 'new1']), true);
-  assert.equal(p.notes.length - before, 2, 'two short notes');
+  assert.equal(p.notes.length - before, 3, 'three soft notes (v7.0c chime)');
   assert.deepEqual(p.vibrations, [120], 'one short vibration');
 });
 
@@ -91,7 +91,7 @@ test('audio unlocks on the first tap: before it no sound is attempted, after it 
   assert.equal(p.notes.length, 0, 'no sound before the user touched the page');
   p.tap(); const afterTap = p.notes.length; p.tick(3000);
   p.api.track('s', ['a', 'b']);
-  assert.equal(p.notes.length - afterTap, 2);
+  assert.equal(p.notes.length - afterTap, 3);
 });
 
 test('mute toggle: default ON; OFF is remembered in localStorage and silences sound and vibration', () => {
@@ -106,7 +106,7 @@ test('mute toggle: default ON; OFF is remembered in localStorage and silences so
   assert.equal(p.api.track('s', ['a']), false); assert.equal(p.vibrations.length, 0);
   const notesBefore = p.notes.length; button.click();
   assert.equal(p.stored.get('basma_notify_sound'), 'on'); assert.ok(button.textContent.includes('يعمل'));
-  assert.equal(p.notes.length - notesBefore, 2, 'turning it on plays a short sample');
+  assert.equal(p.notes.length - notesBefore, 3, 'turning it on plays a short sample');
 });
 
 test('toggle can be placed before the list (manager page)', () => {
