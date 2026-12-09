@@ -67,6 +67,26 @@ self.addEventListener('fetch', event => {
   if (!SHELL.includes(key)) return;
   event.respondWith((async () => (await caches.match(key, { cacheName: CACHE })) || fetch(request))());
 });
+// v7.0b: phone notifications, also when the app is closed. The Basma server sends a data message (generic text, no
+// names); this shows it as a system notification with the phone's own sound. Tapping it opens (or focuses) this app.
+const ICON = SCOPE + 'icon-${page}-192.png';
+self.addEventListener('push', event => {
+  let data = {};
+  try { const message = event.data ? event.data.json() : {}; data = message.data || message.notification || {}; } catch (error) { data = {}; }
+  const title = typeof data.title === 'string' && data.title ? data.title.slice(0, 60) : 'بصمة';
+  const body = typeof data.body === 'string' && data.body ? data.body.slice(0, 160) : 'لديك إشعار جديد';
+  const tag = typeof data.tag === 'string' && /^basma-[a-z_]{1,40}$/.test(data.tag) ? data.tag : 'basma';
+  event.waitUntil(self.registration.showNotification(title, { body, tag, renotify: true, icon: ICON, badge: ICON, dir: 'rtl', lang: 'ar', data: { url: SCOPE } }));
+});
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    const open = windows.find(client => new URL(client.url).pathname.startsWith(SCOPE));
+    if (open) return open.focus();
+    return self.clients.openWindow(SCOPE);
+  })());
+});
 `;
 }
 

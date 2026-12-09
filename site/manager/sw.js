@@ -5,20 +5,21 @@
 // network untouched. A new release changes VERSION, so the browser installs a fresh cache and deletes the old one.
 // v5.16: each file has its own content hash; on a new release UNCHANGED files are copied from the previous cache and
 // only changed files are downloaded (a typical release: a few KB per phone instead of the whole app).
-const VERSION = '1d86ca75a408b281';
+const VERSION = 'f41f677167136a21';
 const SCOPE = '/manager/';
 const FILES = {
-  "/manager/": "bbffe17b1acb",
+  "/manager/": "4e7cdf048b4a",
   "/manager/assets/actions.js": "192bb05e32cc",
   "/manager/assets/checkin-address.js": "9ff140aec323",
   "/manager/assets/config.js": "01501064d14f",
-  "/manager/assets/core.js": "b111ad022c44",
+  "/manager/assets/core.js": "3f576602b4b2",
   "/manager/assets/dialogs.js": "da1a518e7035",
   "/manager/assets/local-store.js": "09891321bbbb",
   "/manager/assets/manager-data.js": "7a91ada56dfe",
-  "/manager/assets/manager-views.js": "580191d02028",
+  "/manager/assets/manager-views.js": "881d66cbb9c8",
   "/manager/assets/manager.js": "379bff8f7293",
   "/manager/assets/notify-sound.js": "d3d64e4b700e",
+  "/manager/assets/push.js": "ccb94783d496",
   "/manager/assets/report-model.js": "1c61eb0ecb97",
   "/manager/assets/safe-dom.js": "a9347101b27d",
   "/manager/icon-manager-192.png": "432358d6f141",
@@ -61,4 +62,24 @@ self.addEventListener('fetch', event => {
   const key = url.pathname === SCOPE + 'index.html' ? SCOPE : url.pathname;
   if (!SHELL.includes(key)) return;
   event.respondWith((async () => (await caches.match(key, { cacheName: CACHE })) || fetch(request))());
+});
+// v7.0b: phone notifications, also when the app is closed. The Basma server sends a data message (generic text, no
+// names); this shows it as a system notification with the phone's own sound. Tapping it opens (or focuses) this app.
+const ICON = SCOPE + 'icon-manager-192.png';
+self.addEventListener('push', event => {
+  let data = {};
+  try { const message = event.data ? event.data.json() : {}; data = message.data || message.notification || {}; } catch (error) { data = {}; }
+  const title = typeof data.title === 'string' && data.title ? data.title.slice(0, 60) : 'بصمة';
+  const body = typeof data.body === 'string' && data.body ? data.body.slice(0, 160) : 'لديك إشعار جديد';
+  const tag = typeof data.tag === 'string' && /^basma-[a-z_]{1,40}$/.test(data.tag) ? data.tag : 'basma';
+  event.waitUntil(self.registration.showNotification(title, { body, tag, renotify: true, icon: ICON, badge: ICON, dir: 'rtl', lang: 'ar', data: { url: SCOPE } }));
+});
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    const open = windows.find(client => new URL(client.url).pathname.startsWith(SCOPE));
+    if (open) return open.focus();
+    return self.clients.openWindow(SCOPE);
+  })());
 });

@@ -213,6 +213,7 @@ let notifTicket=0;
 // v7.0a (owner, 9 Dec 2026): same unread badge as before, plus a short sound + vibration for a NEW unread notification
 // (notify-sound.js decides: never on first load, never for old/seen ones, at most once per 2 s, mute toggle).
 loadNotifBadge=function(){
+  try{window.BasmaPush?.refresh();}catch(error){console.warn('push_refresh_failed',error?.code||'error');} // v7.0b: once per open, signed in
   if(notifListener)DB.ref(`companies/${COMPANY_ID}/notifications/${EMP.id}`).off('value',notifListener);
   notifListener=DB.ref(`companies/${COMPANY_ID}/notifications/${EMP.id}`).on('value',snap=>{
     let count=0;snap.forEach(c=>{const v=c.val();if(v&&typeof v==='object'&&!v.read)count++;});
@@ -224,7 +225,7 @@ loadNotifBadge=function(){
 };
 loadNotifPage=async function(){
   const container=document.getElementById('main-tab-notifs');if(!container)return;
-  const ticket=++notifTicket,header=document.createElement('div');header.className='page-header';header.appendChild(Object.assign(document.createElement('h2'),{textContent:'🔔 الإشعارات'}));try{window.BasmaNotifySound?.mountToggle(header);}catch{}
+  const ticket=++notifTicket,header=document.createElement('div');header.className='page-header';header.appendChild(Object.assign(document.createElement('h2'),{textContent:'🔔 الإشعارات'}));try{window.BasmaNotifySound?.mountToggle(header);}catch{}try{window.BasmaPush?.mount(header);}catch(error){console.warn('push_mount_failed',error?.code||'error');}
   const list=document.createElement('div');list.className='notif-list';list.id='notif-list';list.style.paddingBottom='90px';container.replaceChildren(header,list);
   list.replaceChildren(Basma.stateBox('loading',{text:'جاري تحميل الإشعارات...'}));
   try{loadNotifBadge();}catch{}

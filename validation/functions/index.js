@@ -66,6 +66,66 @@ const DASH = 'touch:dashboard';
 // the open manager page listens to that ONE value and asks for the delta refresh (no timer while connected).
 const LIVE_MARK = cid => `companies/${cid}/settings/liveAt`;
 const touchDash = cid => (cid ? db.ref().update({ [`dashVersions/${cid}`]: `${Date.now()}_${randomBytes(4).toString('hex')}`, [LIVE_MARK(cid)]: Date.now() }).catch(() => {}) : null);
+// v7.0b (owner, 9 Dec 2026): phone (system) notifications through Firebase Cloud Messaging, also when the app is closed.
+// Phone addresses (FCM tokens) live in pushTokens/{uid}/{sha256(token)} = { token, app, at, expiresAt }, written ONLY by
+// the server (admin SDK); the rules' catch-all already refuses every page read/write there (database.rules.json unchanged).
+// pushTokenOwners/{sha256(token)} = { uid, expiresAt }: one phone belongs to ONE login, so a second person signing in on
+// the same phone takes it over and the first person's pushes never reach it.
+// ONE switch for the owner: serverConfig/pushEnabled = false (Firebase console) stops every push at once; missing = on.
+// Lock-screen text is generic (owner decision 3: no names, no message text). Check-ins never push (owner decision 2).
+// Limits: at most 5 phones per login; at most 1 push per 30 s per login (pushThrottle/{uid}); a broadcast pushes at
+// most 10 times an hour per company (pushBroadcasts/{cid}). Pages can never send a push, only these server events.
+// Sending is best effort: it never fails or delays the call it belongs to by more than 8 s.
+const PUSH_MAX_TOKENS = 5, PUSH_GAP_MS = 30000, PUSH_KEEP_MS = 60 * 86400000, PUSH_BROADCASTS_PER_HOUR = 10, PUSH_WAIT_MS = 8000;
+const PUSH_TEXT = { leave_new: 'طلب إجازة جديد', excuse_new: 'طلب عذر جديد', device_new: 'جهاز جديد بانتظار الاعتماد', leaves_res: 'تم الرد على طلب الإجازة',
+  excuses_res: 'تم الرد على طلب العذر', device_ok: 'تم اعتماد جهازك', device_rejected: 'لم يُعتمد الجهاز الجديد', private_msg: 'رسالة جديدة من الإدارة',
+  broadcast: 'إعلان جديد من الإدارة', mission: 'مهمة جديدة' };
+const PUSH_TOKEN = /^[A-Za-z0-9_:-]{20,4096}$/;
+const DEAD_TOKEN = new Set(['messaging/registration-token-not-registered', 'messaging/invalid-registration-token', 'messaging/invalid-argument']);
+let messagingModule = null; // loaded only when a push is really sent (no cold-start cost for other calls)
+const messaging = () => (messagingModule ||= require('firebase-admin/messaging').getMessaging());
+let pushSwitch = { at: 0, on: true };
+async function pushEnabled() {
+  if (Date.now() - pushSwitch.at < 60000) return pushSwitch.on;
+  let on = pushSwitch.on;
+  try { on = (await read('serverConfig/pushEnabled')) !== false; } catch (error) { console.error('push_switch_read_failed', { code: error.code || 'internal' }); }
+  pushSwitch = { at: Date.now(), on };
+  return on;
+}
+const pushTokenKey = token => createHash('sha256').update(token).digest('hex').slice(0, 40);
+const clearPushTokens = uid => (uid ? db.ref(`pushTokens/${uid}`).remove().catch(error => console.error('push_tokens_clear_failed', { code: error.code || 'internal' })) : null);
+// uids: logins to notify. throttle: 1 push per 30 s per login (off for a broadcast, which has its company limit instead).
+async function sendPush(uids, kind, { throttle = true } = {}) {
+  const body = PUSH_TEXT[kind], list = [...new Set((uids || []).filter(uid => typeof uid === 'string' && uid))];
+  if (!body || !list.length) return 0;
+  let timer;
+  const work = (async () => {
+    if (!await pushEnabled()) return 0;
+    const now = Date.now(), targets = [];
+    await Promise.all(list.map(async uid => {
+      const tokens = await read(`pushTokens/${uid}`);
+      const entries = tokens && typeof tokens === 'object' ? Object.entries(tokens).filter(([, t]) => typeof t?.token === 'string') : [];
+      if (!entries.length) return;
+      if (throttle) {
+        const gate = await serverTransaction(db.ref(`pushThrottle/${uid}`), last => (Number.isFinite(last) && now - last < PUSH_GAP_MS ? undefined : now));
+        if (!gate.committed) return;
+      }
+      for (const [key, t] of entries) targets.push({ uid, key, token: t.token });
+    }));
+    let sent = 0;
+    for (let i = 0; i < targets.length; i += 500) {
+      const chunk = targets.slice(i, i + 500);
+      const result = await messaging().sendEachForMulticast({ tokens: chunk.map(t => t.token), data: { title: 'بصمة', body, kind, tag: `basma-${kind}` },
+        webpush: { headers: { Urgency: 'high', TTL: '86400' } } });
+      const dead = {};
+      result.responses.forEach((r, n) => { if (r.success) sent++; else if (DEAD_TOKEN.has(r.error?.code)) dead[`pushTokens/${chunk[n].uid}/${chunk[n].key}`] = null; });
+      if (Object.keys(dead).length) await db.ref().update(dead);
+    }
+    return sent;
+  })().catch(error => { console.error('push_failed', { code: error.code || 'internal' }); return 0; });
+  try { return await Promise.race([work, new Promise(resolve => { timer = setTimeout(() => resolve(-1), PUSH_WAIT_MS); })]); } finally { clearTimeout(timer); }
+}
+async function employeeUid(cid, eid) { try { return await read(`accountLinks/${cid}/employees/${p.key(eid)}`); } catch { return null; } }
 function endpoint(rolesIn, handler) {
   const touches = rolesIn.includes(DASH), roles = rolesIn.filter(role => role !== DASH);
   // v5.16 cost guards: explicit 1 vCPU / 256 MiB / 80 concurrent requests (as live), max 10 instances, no min
@@ -450,6 +510,7 @@ exports.managerDevice = endpoint(['manager', DASH], async ({ uid, member, data }
     await db.ref(`companies/${cid}/notifications/${eid}`).push({ type: 'device_rejected', message: '❌ رفض المدير الجهاز الجديد؛ سجّل البصمة من جهازك المعتمد أو راجع المدير', timestamp: new Date().toISOString(), read: false });
   } else p.fail('عملية غير معروفة', 'invalid-argument');
   await deviceLog(cid, eid, data.action === 'approve' ? 'approved' : 'rejected', { by: uid, label: entry.label || '' });
+  await sendPush([entry.uid || await employeeUid(cid, eid)], data.action === 'approve' ? 'device_ok' : 'device_rejected'); // v7.0b
   await bumpVersion(cid);
   await audit(uid, `device.${data.action}`, `${cid}/${eid}`);
   return { ok: true };
@@ -770,6 +831,7 @@ async function rotateAccount(uid, member) {
   if (!update.committed) p.fail('الحساب غير موجود', 'not-found');
   const nextVersion = update.snapshot.val().version;
   await auth.revokeRefreshTokens(uid);
+  await clearPushTokens(uid); // v7.0b: a reset login gets no pushes on its old phones until it signs in and turns them on again
   await auth.updateUser(uid, { password, disabled: false });
   await auth.setCustomUserClaims(uid, { version: nextVersion });
   await db.ref(`access/${uid}/enabled`).set(true);
@@ -873,7 +935,7 @@ exports.addEmployee = endpoint(['manager', DASH], async ({ uid, member, info, da
 exports.disableEmployee = endpoint(['manager', DASH], async ({ uid, member, data }) => {
   const eid = p.key(data.employeeId), cid = member.companyId;
   const target = await read(`accountLinks/${cid}/employees/${eid}`);
-  if (target) { await db.ref(`access/${target}/enabled`).set(false); await auth.updateUser(target, { disabled: true }); await auth.revokeRefreshTokens(target); }
+  if (target) { await db.ref(`access/${target}/enabled`).set(false); await auth.updateUser(target, { disabled: true }); await auth.revokeRefreshTokens(target); await clearPushTokens(target); }
   const before = await read(`companies/${cid}/employees/${eid}`);
   if (!before) p.fail('الموظف غير موجود', 'not-found');
   await db.ref(`companies/${cid}/employees/${eid}`).update({ status: 'rejected', ...(before.status !== 'rejected' ? { disabledAt: Date.now() } : {}) });
@@ -1084,7 +1146,9 @@ exports.finishWebAuthn = endpoint(['employee'], async ({ uid, member, data }) =>
     const cid = member.companyId, eid = member.employeeId, label = typeof data.deviceLabel === 'string' && data.deviceLabel.trim() ? p.text(data.deviceLabel, 'الجهاز', 80) : 'جهاز';
     await db.ref(`deviceApprovals/${cid}/${eid}`).set({ status: 'pending', credId: credential.id, uid, registeredAt: Date.now(), label });
     await deviceLog(cid, eid, 'registered', { label });
+    const pushManager = read(`accountLinks/${cid}/manager`).catch(() => null); // v7.0b (sent after the notification below)
     await db.ref(`companies/${cid}/notifications/admin`).push({ type: 'device_new', message: `📱 ${activated.snapshot.val()?.name || 'موظف'}: بصمة/جهاز جديد (${label}) بانتظار اعتمادك قبل تسجيل الحضور`, timestamp: new Date().toISOString(), read: false, employeeId: eid });
+    await sendPush([await pushManager], 'device_new');
     await bumpVersion(cid);
     await audit(uid, 'webauthn.register', member.companyId);
     return { registered: true, credentialId: credential.id, deviceStatus: 'pending' };
@@ -1276,6 +1340,7 @@ exports.submitRequest = endpoint(['employee'], async ({ uid, member, info, data 
   await bumpMonth(cid, record.date);
   // Owner decision 6: the manager is notified of every new request.
   await db.ref(`companies/${cid}/notifications/admin`).push({ type: collection === 'leaves' ? 'leave_new' : 'excuse_new', message: collection === 'leaves' ? `🌴 ${employee.name}: طلب إجازة ${record.isPartial ? 'زمنية ' : ''}ليوم ${record.date}` : `📝 ${employee.name}: عذر تأخير (${record.delayMins} دقيقة)`, timestamp: new Date().toISOString(), read: false, employeeId: eid });
+  await sendPush([await read(`accountLinks/${cid}/manager`).catch(() => null)], collection === 'leaves' ? 'leave_new' : 'excuse_new'); // v7.0b
   await audit(uid, `request.${collection}`, `${cid}/${id}`);
   return { ok: true };
 });
@@ -1301,8 +1366,38 @@ exports.sendNotification = endpoint(['manager'], async ({ uid, member, data }) =
   for (const eid of targets) updates[`companies/${cid}/notifications/${eid}/${db.ref().push().key}`] = { type: kind, message, timestamp, read: false };
   if (kind === 'private_msg') updates[`companies/${cid}/private_messages/${db.ref().push().key}`] = { empId: targets[0], empName: employees[targets[0]].name || '', message, createdAt: Date.now(), read: false };
   await db.ref().update(updates);
+  // v7.0b: a broadcast pushes at most 10 times an hour per company (the in-app notifications above are always written).
+  if (kind === 'broadcast') {
+    try { // best effort: the notifications are already saved, so a push problem never fails (and invites a repeat of) this call
+      const hour = Math.floor(Date.now() / 3600000);
+      const quota = await serverTransaction(db.ref(`pushBroadcasts/${cid}`), old => (old?.hour === hour ? (old.count >= PUSH_BROADCASTS_PER_HOUR ? undefined : { hour, count: old.count + 1 }) : { hour, count: 1 }));
+      if (quota.committed) { const links = (await read(`accountLinks/${cid}/employees`)) || {}; await sendPush(targets.map(eid => links[eid]), kind, { throttle: false }); }
+    } catch (error) { console.error('push_broadcast_failed', { code: error.code || 'internal' }); }
+  } else await sendPush([await employeeUid(cid, targets[0])], kind);
   await audit(uid, `notify.${kind}`, cid, { count: targets.length });
   return { ok: true, count: targets.length };
+});
+// v7.0b: the page turns phone notifications on (after the user taps the button and allows them) and refreshes its phone
+// address at most every 12 hours. The app (manager/employee) comes from the login, never from the page.
+function pushToken(value) {
+  if (typeof value !== 'string' || !PUSH_TOKEN.test(value)) p.fail('رمز الإشعارات غير صالح', 'invalid-argument');
+  return value;
+}
+exports.registerPush = endpoint(['manager', 'employee'], async ({ uid, member, data }) => {
+  const token = pushToken(data.token), key = pushTokenKey(token), now = Date.now();
+  const [current, owner] = await Promise.all([read(`pushTokens/${uid}`), read(`pushTokenOwners/${key}`)]);
+  const updates = { [`pushTokens/${uid}/${key}`]: { token, app: member.role, at: now, expiresAt: now + PUSH_KEEP_MS }, [`pushTokenOwners/${key}`]: { uid, expiresAt: now + PUSH_KEEP_MS } };
+  if (owner?.uid && owner.uid !== uid) updates[`pushTokens/${p.key(owner.uid)}/${key}`] = null; // same phone, new person
+  const others = Object.entries(current && typeof current === 'object' ? current : {}).filter(([k]) => k !== key).sort((a, b) => (b[1]?.at || 0) - (a[1]?.at || 0));
+  for (const [k] of others.slice(PUSH_MAX_TOKENS - 1)) updates[`pushTokens/${uid}/${k}`] = null; // keep the 5 newest phones
+  await db.ref().update(updates);
+  return { ok: true, enabled: await pushEnabled() };
+});
+// Logout or "turn off" on this phone: removes this phone's address (no token = every phone of this login).
+exports.unregisterPush = endpoint(['manager', 'employee'], async ({ uid, data }) => {
+  if (data.token === undefined || data.token === null) await db.ref(`pushTokens/${uid}`).remove();
+  else await db.ref(`pushTokens/${uid}/${pushTokenKey(pushToken(data.token))}`).remove();
+  return { ok: true };
 });
 exports.changePassword = endpoint(allRoles, async ({ uid, token, member, data }) => {
   return withLock(uid, async () => {
@@ -1312,6 +1407,7 @@ exports.changePassword = endpoint(allRoles, async ({ uid, token, member, data })
   if (!advanced.committed) p.fail('تغيّرت الجلسة. سجّل الدخول مجددًا', 'unauthenticated');
   await auth.updateUser(uid, { password: data.password });
   await auth.revokeRefreshTokens(uid);
+  await clearPushTokens(uid); // v7.0b
   await auth.setCustomUserClaims(uid, { version: member.version + 1 });
   await db.ref(`access/${uid}/enabled`).set(true);
   await audit(uid, 'password.change', uid);
@@ -1365,6 +1461,7 @@ exports.reviewRequest = endpoint(['manager'], async ({ uid, member, info, data }
   const note = { type: `${data.collection}_res`, message: data.status === 'approved' ? 'تم قبول طلبك' : 'تم رفض طلبك', read: false, timestamp: new Date().toISOString() };
   updates[`companies/${cid}/notifications/${request.empId}/${db.ref().push().key}`] = note;
   await db.ref().update(updates);
+  await sendPush([await employeeUid(cid, request.empId)], note.type); // v7.0b
   await bumpMonth(cid, request.date);
   await audit(uid, 'request.review', `${cid}/${id}`, { status: data.status });
   return { ok: true };
@@ -1383,7 +1480,7 @@ exports.manualAttendance = endpoint(['manager'], async ({ uid, member, info, dat
   return { ok: true };
 });
 exports.cleanupSecurityState = onSchedule({ schedule: 'every 24 hours', region, maxInstances: 1, timeoutSeconds: 300 }, async () => {
-  for (const root of ['challenges', 'proofs']) {
+  for (const root of ['challenges', 'proofs', 'pushTokens']) { // v7.0b: pushTokens expire 60 days after the phone last checked in
     // Cursor batches bound memory. Expired proofs are retained briefly for diagnosing replay attempts.
     let cursor;
     do {
@@ -1395,6 +1492,20 @@ exports.cleanupSecurityState = onSchedule({ schedule: 'every 24 hours', region, 
       users.forEach(user => { cursor = user.key; user.forEach(item => { if (item.val().expiresAt < Date.now() - 86400000) updates[`${root}/${user.key}/${item.key}`] = null; }); });
       if (Object.keys(updates).length) await db.ref().update(updates);
       if (users.numChildren() < 100) break;
+    } while (cursor);
+  }
+  // v7.0b: expired phone-owner records (flat: pushTokenOwners/{key} = { uid, expiresAt }), in the same cursor batches.
+  {
+    let cursor;
+    do {
+      let query = db.ref('pushTokenOwners').orderByKey().limitToFirst(500);
+      if (cursor) query = query.startAfter(cursor);
+      const owners = await query.get();
+      if (!owners.exists()) break;
+      const updates = {};
+      owners.forEach(owner => { cursor = owner.key; if (!(owner.val()?.expiresAt >= Date.now() - 86400000)) updates[`pushTokenOwners/${owner.key}`] = null; });
+      if (Object.keys(updates).length) await db.ref().update(updates);
+      if (owners.numChildren() < 500) break;
     } while (cursor);
   }
   // Seller reminder: one notification per company and expiry date, during the last 7 days.

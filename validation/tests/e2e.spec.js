@@ -354,11 +354,15 @@ test.describe('full flow on local emulators', () => {
       const mToggle = m.page.locator('#page-admin-notifs .basma-sound-toggle, .basma-sound-toggle').first(); await expect(mToggle).toContainText('صوت الإشعارات: يعمل');
       await mToggle.click(); await expect(mToggle).toContainText('مكتوم'); expect(await m.page.evaluate(() => localStorage.getItem('basma_notify_sound'))).toBe('off');
       await mToggle.click(); await expect(mToggle).toContainText('يعمل'); expect(await m.page.evaluate(() => typeof window.BasmaNotifySound?.track)).toBe('function');
+      // v7.0b: phone-notification button shown next to the sound toggle (clicking would open the browser's permission prompt).
+      await expect(m.page.locator('.basma-push-toggle').first()).toBeVisible(); expect(await m.page.evaluate(() => typeof window.BasmaPush?.enable)).toBe('function');
       await approveDevice(m, 'e2e موظف البصمة'); await shot(m.page, 'manager-device-approved'); await m.g.verify(m.page, 'manager device approval'); await m.g.context.close();
       const t = Date.now(); await expect(page.locator('#btn-checkin')).toBeEnabled({ timeout: 20000 }); timing('employee page updated after manager approval (no reload)', Date.now() - t);
     }, { timeout: 60000 });
     await test.step('employee: notifications, leave and excuse pages', async () => {
-      await show(page, 'showTab', 'notifs'); await expect(page.locator('#main-tab-notifs')).toContainText('e2e إشعار للموظف'); await expect(page.locator('#main-tab-notifs .basma-sound-toggle')).toContainText('صوت الإشعارات: يعمل'); // v7.0a await shot(page, 'employee-notifications');
+      await show(page, 'showTab', 'notifs'); await expect(page.locator('#main-tab-notifs')).toContainText('e2e إشعار للموظف'); await expect(page.locator('#main-tab-notifs .basma-sound-toggle')).toContainText('صوت الإشعارات: يعمل'); // v7.0a
+      await expect(page.locator('#main-tab-notifs .basma-push-toggle')).toBeVisible(); // v7.0b
+      await shot(page, 'employee-notifications');
       await show(page, 'showTab', 'leave'); await page.waitForTimeout(1500); await shot(page, 'employee-leave');
       await show(page, 'showTab', 'excuse'); await page.waitForTimeout(1500); await shot(page, 'employee-excuse');
       // v5.17: one excuse type only (lateness); timed leave is also from tomorrow at the earliest.
@@ -661,7 +665,7 @@ test.describe('a phone with the OLD version updates itself; the address box (loc
     expect((await phone.cdp.send('WebAuthn.getCredentials', { authenticatorId: phone.authenticatorId })).credentials.length, 'the fingerprint is on this phone').toBe(1);
     await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker?.controller), { timeout: 20000 }).toBe(true); // the old version is cached and in control
     await page.reload(); await expect(page.locator('#btn-checkin')).toBeVisible({ timeout: 30000 });
-    await expect(page.locator('#app-version')).toContainText('الإصدار 7.0a', { timeout: 15000 });
+    await expect(page.locator('#app-version')).toContainText('الإصدار 7.0b', { timeout: 15000 });
     const before = await page.locator('#app-version').innerText();
     // A NEW release appears on the server (only the service worker's version code changes, as in a real release).
     // The new release stays on the server until the END of this test (like a real release); it is restored only then.

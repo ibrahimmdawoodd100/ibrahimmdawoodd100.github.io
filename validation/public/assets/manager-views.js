@@ -531,6 +531,7 @@ loadAdminNotifBadge=function(){
   if(adminNotifBadgeListener){adminNotifBadgeListener.query.off('value',adminNotifBadgeListener.handler);}
   const handler=query.on('value',snapshot=>{try{token.check();const count=snapshot.numChildren(),badge=document.getElementById('admin-notif-badge');badge.textContent=count;badge.style.display=count?'inline':'none';adminNotifCount=count; try{const sound=window.BasmaNotifySound;if(sound)sound.track(`manager:${COMPANY_ID}`,sound.keysOf(snapshot,false));}catch{/* v7.0a: sound for a NEW unread notification; a failure never breaks the badge */}}catch{}});
   adminNotifBadgeListener={query,handler};
+  try{window.BasmaPush?.refresh();}catch(error){console.warn('push_refresh_failed',error?.code||'error');} // v7.0b: once per open, signed in
 };
 let dashRefresh=null,dashRefreshAt=0;
 async function refreshVisibleManager(){
@@ -955,6 +956,7 @@ openMissionModal=function(key){
 loadAdminNotifPage=async function(){
   const list=document.getElementById('admin-notif-list');if(!list)return;
   try{window.BasmaNotifySound?.mountToggle(list.parentNode,list);}catch{} // v7.0a: mute/unmute the notification sound
+  try{window.BasmaPush?.mount(list.parentNode,list);}catch(error){console.warn('push_mount_failed',error?.code||'error');} // v7.0b: phone notifications
   if(adminNotifPageListener){DB.ref(`companies/${COMPANY_ID}/notifications/admin`).off('value',adminNotifPageListener);adminNotifPageListener=null;}
   const value=await managerListLoad('notifications',list,()=>managerListPage('notifications'),{loading:'جاري تحميل الإشعارات...'});
   if(!value)return;

@@ -8,7 +8,7 @@ function basmaPref(name) {
 function basmaPrefSet(name, value) { try { localStorage.setItem(`basma.${name}`, value); localStorage.removeItem(name); } catch {} }
 function basmaPrefDel(name) { try { localStorage.removeItem(`basma.${name}`); localStorage.removeItem(name); } catch {} }
 // v6.9 (owner, 27 Nov 2026): the release name shown in the profile/account menu (with the service worker's version code).
-const BASMA_APP_VERSION = '7.0a';
+const BASMA_APP_VERSION = '7.0b';
 window.Basma = (() => {
   let app, profile, ready, selectedRole, persistenceMode, inflight = 0, checkinBusy = 0, lastCheckinAt = 0;
   function init(role) {
@@ -134,9 +134,12 @@ window.Basma = (() => {
     const email = username.includes('@') ? username.trim() : `${username.trim()}@basma.app`;
     const signed = await app.auth().signInWithEmailAndPassword(email, password);
     rememberUser(signed.user.uid);
+    window.dispatchEvent?.(new CustomEvent('basma-signed-in')); // v7.0b: phone notifications re-register after a new sign-in
     return session(role);
   }
   async function logout() {
+    // v7.0b: remove this phone from the server's push list while still signed in (at most 3 s; never blocks the logout).
+    try { await Promise.race([window.BasmaPush?.beforeLogout?.(), new Promise(resolve => setTimeout(resolve, 3000))]); } catch (error) { console.warn('push_logout_failed', error?.code || 'error'); }
     window.dispatchEvent?.(new CustomEvent('basma-session-ended'));
     if (app) { app.database().goOffline(); await app.auth().signOut(); }
     clearLocalState();
