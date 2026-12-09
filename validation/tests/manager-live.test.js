@@ -88,16 +88,24 @@ test('listener refused (e.g. permission): the 20-minute fallback stays on',async
   await p.refuse(MARK);assert.deepEqual(p.activeIntervals().map(t=>t.ms),[1200000]);
 });
 test('hidden page: listener off, nothing waits, no timer; back: listener again and a missed change is caught up',async()=>{
+  // v7.0a: made deterministic. Before, the marker sent on return sat exactly on the "already covered" boundary of the
+  // return refresh (same millisecond -> covered), so the result depended on whether 1 ms of real time passed (failed once
+  // in CI, and always with a frozen clock, on the old code too). Now: a live refresh runs, a NEWER change arrives, the
+  // page is hidden and back within 15 s (the return refresh is skipped), so ONLY the listener can catch the change up.
   const p=page();await p.context.loadDashboard();await p.arm();await p.emit('.info/connected',true);
   p.later(5*60000);await p.emit(MARK,p.now());assert.equal(p.pending().length,1);
+  p.later(3000);await p.run(p.pending()[0]);assert.equal(p.sent.length,2,'the live refresh ran');
+  p.later(2000);const missed=p.now();await p.emit(MARK,missed);assert.equal(p.pending().length,1,'a newer change waits for the 60 s gap');
   await p.visibility('hidden');
   assert.deepEqual(paths(p),[],'listener removed while hidden');assert.ok(p.offs.includes(MARK));
   assert.deepEqual(p.pending(),[],'the waiting refresh is cancelled');assert.deepEqual(p.activeIntervals(),[],'no fallback while hidden');
-  p.later(10*1000); // back after 10 s: the usual return refresh is skipped (15 s guard), so the listener must catch up
+  p.later(10*1000); // back after 10 s: the usual return refresh is skipped (15 s guard since the live refresh), so the listener must catch up
   await p.visibility('visible');
+  assert.equal(p.sent.length,2,'no return refresh within 15 s of the last one');
   assert.deepEqual(paths(p),['.info/connected',MARK],'listener back');
-  await p.emit('.info/connected',true);await p.emit(MARK,p.now()-10000);
+  await p.emit('.info/connected',true);await p.emit(MARK,missed);
   assert.equal(p.pending().length,1,'the change made while hidden is fetched');
+  p.later(p.pending()[0].ms);await p.run(p.pending()[0]);assert.equal(p.sent.length,3,'and it is loaded');
 });
 test('the manual ↻ button still loads everything at once',async()=>{
   const p=page();await p.context.loadDashboard();await p.arm();await p.emit('.info/connected',true);
